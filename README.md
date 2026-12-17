@@ -1,4 +1,4 @@
-# Aura
+# ᗩᘎᖇᗩ
 
 Unified binary-tree memory and context engine plugin for Hermes Agent.
 
