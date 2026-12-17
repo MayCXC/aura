@@ -34,20 +34,22 @@ logger = logging.getLogger(__name__)
 def _resolve_model_threshold(
     model: str, model_thresholds: dict[str, float], base: float, provider: str = ""
 ) -> float:
-    """Resolve per-model compaction threshold via Hermes's canonical ``resolve_model_threshold``."""
-    try:
-        from agent.context_compressor import resolve_model_threshold
-
-        return float(resolve_model_threshold(model, model_thresholds or {}, base, provider))
-    except Exception:
-        pass
+    """Resolve per-model compaction threshold (longest case-insensitive substring match, provider-scoped aware)."""
     m = (model or "").strip().lower()
+    prov = (provider or "").strip().lower()
     best_len = -1
     best_val = base
-    for pat, val in (model_thresholds or {}).items():
-        p = pat.strip().lower()
-        if p and p in m and len(p) > best_len:
-            best_len = len(p)
+    for raw_key, val in (model_thresholds or {}).items():
+        key = raw_key.strip().lower()
+        if not key:
+            continue
+        if ":" in key:
+            p_scope, pat = key.split(":", 1)
+            if prov and p_scope.strip() != prov:
+                continue
+            key = pat.strip()
+        if key and key in m and len(key) > best_len:
+            best_len = len(key)
             best_val = float(val)
     return best_val
 
@@ -223,9 +225,14 @@ class AuraContextEngine(ContextEngine):
             self._model = str(model)
         if provider:
             self._provider = str(provider)
-        if context_length and int(context_length) > 0:
-            self.context_length = int(context_length)
-        self._recompute_threshold(self._model, self._provider)
+        eff_ctx = int(context_length) if context_length and int(context_length) > 0 else self.context_length
+        try:
+            super().update_model(self._model, eff_ctx, base_url, api_key, self._provider, api_mode)
+            if self._threshold_tokens_cap is not None and self._threshold_tokens_cap > 0:
+                self.threshold_tokens = min(max(1, self.threshold_tokens), self._threshold_tokens_cap)
+        except Exception:
+            self.context_length = eff_ctx
+            self._recompute_threshold(self._model, self._provider)
 
     def has_content_to_compress(self, messages: list[dict[str, Any]]) -> bool:
         non_system = sum(
