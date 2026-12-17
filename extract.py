@@ -41,7 +41,37 @@ _FILE_PATH_RE = re.compile(
     r"(?:(?:/[A-Za-z0-9._-]+){2,}|(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8})(?::\d+)?"
 )
 _EXIT_ERR_RE = re.compile(r"\bexit(?:_code| code)?[=:\s]+([1-9][0-9]*)\b", re.IGNORECASE)
-_JSON_NONNULL_ERR_RE = re.compile(r'"error"\s*:\s*(?!null\b|false\b|""\s*[,}\s])', re.IGNORECASE)
+_JSON_NONNULL_ERR_RE = re.compile(r'"error"\s*:\s*(?=\S)(?!null\b|false\b|""\s*(?:[,}]|$))', re.IGNORECASE)
+
+
+def _is_tool_error(content: str) -> bool:
+    """Deterministically classify a tool result as an error without tripping on JSON ``error: null``."""
+    stripped = content.lstrip()
+    if not stripped:
+        return False
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, dict):
+                rc = obj.get("exit_code")
+                if isinstance(rc, int) and rc != 0:
+                    return True
+                err_val = obj.get("error")
+                if err_val not in (None, False, "", 0):
+                    return True
+                if obj.get("ok") is False or obj.get("success") is False:
+                    return True
+                return False
+        except (ValueError, TypeError):
+            pass
+    head800 = content[:800]
+    head400 = content[:400]
+    return (
+        bool(_EXIT_ERR_RE.search(head800))
+        or "traceback (most recent call last)" in head800.lower()
+        or bool(_JSON_NONNULL_ERR_RE.search(head400))
+        or stripped[:16].lower().startswith("error")
+    )
 _SYNTHETIC_USER_PREFIXES = (
     "[async delegation",
     "[important:",
@@ -346,14 +376,7 @@ def project_turn(
                 spill_refs.append(m.group(1).rstrip(".,;:"))
             raw_anchor_pool.append(content[:1500])
             # Detect errors/non-zero exits deterministically (never treat JSON "error": null / false / "" as an error)
-            head800 = content[:800]
-            head400 = content[:400]
-            is_err = (
-                bool(_EXIT_ERR_RE.search(head800))
-                or "traceback (most recent call last)" in head800.lower()
-                or bool(_JSON_NONNULL_ERR_RE.search(head400))
-                or head400.lstrip().lower().startswith("error")
-            )
+            is_err = _is_tool_error(content)
             preview = one_line(content, 240) if content else ""
             if is_err and preview:
                 errors.append(f"{tname}: {preview[:140]}")
