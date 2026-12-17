@@ -37,36 +37,6 @@ _FRONTIER_HEADER = (
 )
 
 
-def _split_turns_from_openai_messages(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-    """Partition an OpenAI-format message list into logical user turns (fallback when persistence is absent)."""
-    turns: list[list[dict[str, Any]]] = []
-    current: list[dict[str, Any]] = []
-    for idx, msg in enumerate(messages):
-        if not isinstance(msg, dict):
-            continue
-        role = str(msg.get("role") or "").strip().lower()
-        if role == "system":
-            continue
-        if role == "user":
-            if current:
-                turns.append(current)
-            raw_content = str(msg.get("content") or "")
-            if raw_content.lstrip().startswith("[CONTEXT COMPACTION"):
-                current = []
-                continue
-            enriched = dict(msg)
-            enriched.setdefault("id", idx + 1)
-            current = [enriched]
-        else:
-            if current:
-                enriched = dict(msg)
-                enriched.setdefault("id", idx + 1)
-                current.append(enriched)
-    if current:
-        turns.append(current)
-    return turns
-
-
 class AuraMemoryProvider(MemoryProvider):
     """Per-profile MemoryProvider half of Aura over ``plugin_db("aura")``."""
 
@@ -113,9 +83,9 @@ class AuraMemoryProvider(MemoryProvider):
             return None
 
     def initialize(self, session_id: str, **kwargs: Any) -> None:
-        """Bind profile home, replay any unseen prior turns, and snapshot ``[0..S)`` once."""
+        """Bind profile home once, replay any unseen prior turns, and snapshot ``[0..S)`` once."""
         raw_home = kwargs.get("hermes_home")
-        if raw_home:
+        if raw_home and self._hermes_home is None:
             self._hermes_home = Path(str(raw_home))
         self._session_id = str(session_id or "")
         self._agent_context = str(kwargs.get("agent_context") or "primary").strip().lower()
@@ -186,17 +156,7 @@ class AuraMemoryProvider(MemoryProvider):
             sid = str(session_id or self._session_id)
             if sid:
                 reader = self._open_persistence_reader()
-                ingested = store.catch_up_session(reader, sid) if reader is not None else 0
-                if ingested == 0 and messages:
-                    turns = _split_turns_from_openai_messages(messages)
-                    if turns:
-                        last_turn = turns[-1]
-                        if not store.find_session_leaf_by_user_text(
-                            sid,
-                            str(next((m.get("content") or "" for m in last_turn if str(m.get("role") or "").lower() == "user"), "")),
-                        ):
-                            store.ingest_turn(sid, last_turn)
-                            ingested = 1
+                ingested = store.sync_session_turns(sid, persistence=reader, messages=messages)
                 if ingested > 0:
                     store.fold_frontier()
             self._aux.drain(store, limit=4)
@@ -272,20 +232,12 @@ class AuraMemoryProvider(MemoryProvider):
             return ""
         try:
             store = self._open_store()
-            ingested = 0
             reader = self._open_persistence_reader()
-            if reader is not None and self._session_id:
-                ingested = store.catch_up_session(reader, self._session_id)
-            if ingested == 0 and messages:
-                # Fallback when running against synthetic/in-memory messages not yet in persistence
-                turns = _split_turns_from_openai_messages(messages)
-                existing_cursor = store.get_session_cursor(self._session_id) if self._session_id else 0
-                for turn_rows in turns:
-                    hi_id = max(int(r.get("id", 0) or 0) for r in turn_rows)
-                    if hi_id > existing_cursor:
-                        created = store.ingest_turn(self._session_id or "memory", turn_rows)
-                        if created is not None:
-                            ingested += 1
+            ingested = store.sync_session_turns(
+                self._session_id or "memory",
+                persistence=reader,
+                messages=messages,
+            )
             store.fold_frontier()
             self._aux.drain(store, limit=4)
             total = store.leaf_count

@@ -213,6 +213,38 @@ class TreeNode:
         return len(self.render_line().encode("utf-8")) + 1
 
 
+def split_openai_turns(messages: Sequence[Mapping[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Partition an OpenAI-format message list into logical user turns (fallback when persistence is absent)."""
+    turns: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, Mapping):
+            continue
+        role = str(msg.get("role") or "").strip().lower()
+        if role == "system":
+            continue
+        if role == "user":
+            if current:
+                turns.append(current)
+            raw_content = str(msg.get("content") or "")
+            if raw_content.lstrip().startswith("[CONTEXT COMPACTION"):
+                current = []
+                continue
+            enriched = dict(msg)
+            enriched.setdefault("id", idx + 1)
+            current = [enriched]
+        elif current:
+            enriched = dict(msg)
+            enriched.setdefault("id", idx + 1)
+            current.append(enriched)
+    if current:
+        turns.append(current)
+    return turns
+
+
+_REVIEW_PROMPT_PREFIX = "Review the conversation above and update"
+
+
 class AuraStore:
     """Thread-safe SQLite store for Aura's binary memory tree, frontier, and Porter FTS5 index."""
 
@@ -563,13 +595,13 @@ class AuraStore:
         *,
         min_leaf: int = 0,
     ) -> Optional[int]:
-        """Find the earliest ``L0`` leaf (``idx >= min_leaf``) in ``session_id`` whose user ask matches ``user_text``."""
+        """Find the latest ``L0`` leaf (``idx >= min_leaf``) in ``session_id`` whose user ask matches ``user_text``."""
         needle = one_line(clean_text(user_text), 140)
         if not session_id or not needle:
             return None
         with self._lock:
             rows = self._conn.execute(
-                "SELECT idx, anchor_index_json FROM nodes WHERE level = 0 AND session_id = ? AND idx >= ? ORDER BY idx ASC",
+                "SELECT idx, anchor_index_json FROM nodes WHERE level = 0 AND session_id = ? AND idx >= ? ORDER BY idx DESC",
                 (session_id, max(0, int(min_leaf))),
             ).fetchall()
             for idx, idx_json in rows:
@@ -1790,6 +1822,40 @@ class AuraStore:
             return out
 
     # -- Deterministic replay over Hermes persistence -------------------------
+
+    def sync_session_turns(
+        self,
+        session_id: str,
+        *,
+        persistence: Any = None,
+        messages: Optional[Sequence[Mapping[str, Any]]] = None,
+    ) -> int:
+        """Single canonical idempotent turn ingestion across ContextEngine, MemoryProvider, and pre-compress.
+
+        Prefers public ``persistence.messages``; falls back cleanly to OpenAI ``messages``
+        with deterministic cursor idempotency (handling repeated user prompts like ``"boop"``
+        while skipping synthetic review prompts).
+        """
+        if not session_id:
+            return 0
+        ingested = self.catch_up_session(persistence, session_id) if persistence is not None else 0
+        if ingested > 0 or not messages:
+            return ingested
+        cursor = self.get_session_cursor(session_id)
+        for turn_rows in split_openai_turns(messages):
+            first_user = next(
+                (str(m.get("content") or "") for m in turn_rows if str(m.get("role") or "").lower() == "user"),
+                "",
+            )
+            if first_user.lstrip().startswith(_REVIEW_PROMPT_PREFIX):
+                continue
+            hi_id = max(int(r.get("id", 0) or 0) for r in turn_rows)
+            if hi_id <= cursor:
+                continue
+            if self.ingest_turn(session_id, turn_rows) is not None:
+                ingested += 1
+                cursor = max(cursor, hi_id)
+        return ingested
 
     def catch_up_session(self, persistence: Any, session_id: str) -> int:
         """Ingest any newly committed turns of ``session_id`` via public ``persistence.messages``.

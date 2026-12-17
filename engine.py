@@ -24,7 +24,6 @@ from agent.context_engine import ContextEngine
 from .aux import AuxSummarizer
 from .config import AuraConfig, PLUGIN_NAME, resolve_config
 from .extract import _is_tool_error, clean_text, extract_anchors, one_line
-from .provider import _split_turns_from_openai_messages
 from .store import AuraStore
 from .tools import dispatch_tool_call, get_tool_schemas as _aura_tool_schemas
 
@@ -188,6 +187,12 @@ class AuraContextEngine(ContextEngine):
             self.context_length = int(kwargs["context_length"])
         if kwargs.get("model"):
             self._model = str(kwargs["model"])
+        parent_sid = str(kwargs.get("parent_session_id") or "")
+        if self._session_id and parent_sid and parent_sid != self._session_id:
+            try:
+                self._get_store().inherit_session_state(parent_sid, self._session_id)
+            except Exception:
+                pass
         self._recompute_threshold(self._model)
 
     def on_session_reset(self) -> None:
@@ -286,22 +291,11 @@ class AuraContextEngine(ContextEngine):
             return
         try:
             store = self._get_store()
-            ingested = 0
-            if self._persistence is not None:
-                ingested = store.catch_up_session(self._persistence, self._session_id)
-            elif messages:
-                turns = _split_turns_from_openai_messages(messages)
-                if turns:
-                    last_turn = turns[-1]
-                    first_user = next(
-                        (str(m.get("content") or "") for m in last_turn if str(m.get("role") or "").lower() == "user"),
-                        "",
-                    )
-                    if first_user.lstrip().startswith("Review the conversation above and update"):
-                        return
-                    created = store.ingest_turn(self._session_id, last_turn)
-                    if created is not None:
-                        ingested = 1
+            ingested = store.sync_session_turns(
+                self._session_id,
+                persistence=self._persistence,
+                messages=messages,
+            )
             if ingested > 0:
                 store.fold_frontier(context_length=self.context_length)
             # Level-triggered drain: retries failed reductions or backlog even on non-folding turns
@@ -345,13 +339,12 @@ class AuraContextEngine(ContextEngine):
             return messages
 
         store = self._get_store()
-        # Ensure turns in the compacted prefix are indexed in aura.db (idempotent if on_pre_compress ran)
-        ingested = 0
-        if self._persistence is not None and self._session_id:
-            ingested = store.catch_up_session(self._persistence, self._session_id)
-        if ingested == 0:
-            for turn_rows in _split_turns_from_openai_messages(to_compact):
-                store.ingest_turn(self._session_id or "memory", turn_rows)
+        # Ensure turns in the compacted prefix are indexed in aura.db (single canonical path, idempotent)
+        store.sync_session_turns(
+            self._session_id or "memory",
+            persistence=self._persistence,
+            messages=to_compact,
+        )
 
         store.fold_frontier(context_length=self.context_length)
         self._aux.drain(store, limit=4)

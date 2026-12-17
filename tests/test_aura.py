@@ -739,22 +739,29 @@ def test_session_lifecycle_switch_branch_reset_undo_and_atomic_eviction(tmp_path
     assert mp_branch.system_prompt_block() == parent_snap
     mp_branch.shutdown()
 
-    # 6. Single-slot MemoryProvider-only mode (no AuraContextEngine): sync_turn ingests turns idempotently
+    # 6. Single-slot MemoryProvider-only mode: idempotent sync_turn AND handles repeated identical prompts ("boop")
     mp_solo = AuraMemoryProvider()
     mp_solo.initialize("sess-solo", hermes_home=str(home), resumed=False)
     solo_msgs = [
-        {"role": "user", "content": "Solo provider-only turn on src/solo.py"},
+        {"role": "user", "content": "boop"},
         {"role": "assistant", "content": "Handled src/solo.py cleanly."},
     ]
-    mp_solo.sync_turn("Solo provider-only turn on src/solo.py", "Handled src/solo.py cleanly.", session_id="sess-solo", messages=solo_msgs)
-    mp_solo.sync_turn("Solo provider-only turn on src/solo.py", "Handled src/solo.py cleanly.", session_id="sess-solo", messages=solo_msgs)
+    mp_solo.sync_turn("boop", "Handled src/solo.py cleanly.", session_id="sess-solo", messages=solo_msgs)
+    mp_solo.sync_turn("boop", "Handled src/solo.py cleanly.", session_id="sess-solo", messages=solo_msgs)
+    solo_msgs.extend([
+        {"role": "user", "content": "boop"},
+        {"role": "assistant", "content": "Second boop handled cleanly."},
+    ])
+    mp_solo.sync_turn("boop", "Second boop handled cleanly.", session_id="sess-solo", messages=solo_msgs)
     mp_solo.on_session_end(solo_msgs)
     mp_solo.shutdown()
 
     st_solo = AuraStore(hermes_home=home)
     rec_solo = st_solo.recall("src/solo.py", mode="anchor")
     assert rec_solo["ok"] is True and rec_solo["count"] == 1
-    assert st_solo.leaf_count == 4  # ingested ONCE, idempotent on second sync_turn!
+    assert st_solo.leaf_count == 5  # first boop ingested once (not twice), second boop ALSO ingested!
+    # DESC match for repeated prompt finds latest "boop" (leaf 4), not earliest (leaf 3)
+    assert st_solo.find_session_leaf_by_user_text("sess-solo", "boop") == 4
     st_solo.close()
 
     # 7. Atomic coupled LRU eviction: no orphan session_start_leaf left behind
