@@ -91,9 +91,10 @@ class AuraMemoryProvider(MemoryProvider):
         return True
 
     def _open_store(self, hermes_home: Optional[str | Path] = None) -> AuraStore:
-        if self._store is not None and (hermes_home is None or self._hermes_home == Path(hermes_home)):
+        # Multiplexing contract: once bound at initialize(), keep the instance pinned to its owning profile
+        if self._store is not None:
             return self._store
-        home = Path(hermes_home) if hermes_home is not None else self._hermes_home
+        home = self._hermes_home if self._hermes_home is not None else (Path(hermes_home) if hermes_home is not None else None)
         self._store = AuraStore(hermes_home=home)
         return self._store
 
@@ -134,6 +135,9 @@ class AuraMemoryProvider(MemoryProvider):
         is_primary = self._agent_context not in _NON_PRIMARY_CONTEXTS
         resumed = kwargs.get("resumed")
         force_fresh = bool(kwargs.get("_force_fresh", False)) or (resumed is False)
+        parent_sid = str(kwargs.get("parent_session_id") or "")
+        if is_primary and self._session_id and parent_sid and parent_sid != self._session_id and not force_fresh:
+            store.inherit_session_state(parent_sid, self._session_id)
 
         existing_state = (
             None
@@ -171,16 +175,48 @@ class AuraMemoryProvider(MemoryProvider):
         assistant_content: str,
         *,
         session_id: str = "",
+        messages: Optional[list[dict[str, Any]]] = None,
         **kwargs: Any,
     ) -> None:
-        """Level-triggered background aux_summary catch-up for any ready folded nodes (non-blocking)."""
+        """Idempotent turn sync + level-triggered aux drain (works in both dual-slot and memory-only mode)."""
         if self._agent_context in _NON_PRIMARY_CONTEXTS:
             return
         try:
             store = self._open_store()
+            sid = str(session_id or self._session_id)
+            if sid:
+                reader = self._open_persistence_reader()
+                ingested = store.catch_up_session(reader, sid) if reader is not None else 0
+                if ingested == 0 and messages:
+                    turns = _split_turns_from_openai_messages(messages)
+                    if turns:
+                        last_turn = turns[-1]
+                        if not store.find_session_leaf_by_user_text(
+                            sid,
+                            str(next((m.get("content") or "" for m in last_turn if str(m.get("role") or "").lower() == "user"), "")),
+                        ):
+                            store.ingest_turn(sid, last_turn)
+                            ingested = 1
+                if ingested > 0:
+                    store.fold_frontier()
             self._aux.drain(store, limit=4)
         except Exception as exc:
-            logger.debug("Aura sync_turn aux schedule skipped: %s", exc)
+            logger.debug("Aura sync_turn skipped: %s", exc)
+
+    def on_session_end(self, messages: list[dict[str, Any]]) -> None:
+        """Flush any un-indexed turns and drain ready reductions at real session boundaries."""
+        if self._agent_context in _NON_PRIMARY_CONTEXTS:
+            return
+        try:
+            store = self._open_store()
+            if self._session_id:
+                reader = self._open_persistence_reader()
+                if reader is not None:
+                    store.catch_up_session(reader, self._session_id)
+            store.fold_frontier()
+            self._aux.drain(store, limit=4)
+        except Exception as exc:
+            logger.debug("Aura provider on_session_end skipped: %s", exc)
 
     def system_prompt_block(self) -> str:
         """Return the session-snapshotted ``[0..S)`` frontier (100% cache-stable)."""

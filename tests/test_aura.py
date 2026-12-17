@@ -732,15 +732,40 @@ def test_session_lifecycle_switch_branch_reset_undo_and_atomic_eviction(tmp_path
     assert "Parent turn X" in mp.system_prompt_block()
     assert mp.system_prompt_block() != parent_snap
 
-    # 5. Atomic coupled LRU eviction: no orphan session_start_leaf left behind
-    st = AuraStore(hermes_home=home)
-    st.set_session_state("ev-1", 1, "snap1", overwrite=True, max_retained=2)
-    st.set_session_state("ev-2", 2, "snap2", overwrite=True, max_retained=2)
-    st.set_session_state("ev-3", 3, "snap3", overwrite=True, max_retained=2)
-    assert st.get_session_state("ev-1") is None
-    assert st.get_session_start_leaf("ev-1") is None
-    assert st.get_session_snapshot("ev-1") is None
-    assert st.get_session_state("ev-2") == {"start_leaf": 2, "snapshot": "snap2"}
-    assert st.get_session_state("ev-3") == {"start_leaf": 3, "snapshot": "snap3"}
-    st.close()
+    # 5. Fresh-process /branch via initialize(parent_session_id=..., resumed=True) inherits parent snapshot
+    mp_branch = AuraMemoryProvider()
+    mp_branch.initialize("sess-branch-fresh", hermes_home=str(home), parent_session_id="sess-branch", resumed=True)
+    assert mp_branch._session_start_leaf == 2
+    assert mp_branch.system_prompt_block() == parent_snap
+    mp_branch.shutdown()
+
+    # 6. Single-slot MemoryProvider-only mode (no AuraContextEngine): sync_turn ingests turns idempotently
+    mp_solo = AuraMemoryProvider()
+    mp_solo.initialize("sess-solo", hermes_home=str(home), resumed=False)
+    solo_msgs = [
+        {"role": "user", "content": "Solo provider-only turn on src/solo.py"},
+        {"role": "assistant", "content": "Handled src/solo.py cleanly."},
+    ]
+    mp_solo.sync_turn("Solo provider-only turn on src/solo.py", "Handled src/solo.py cleanly.", session_id="sess-solo", messages=solo_msgs)
+    mp_solo.sync_turn("Solo provider-only turn on src/solo.py", "Handled src/solo.py cleanly.", session_id="sess-solo", messages=solo_msgs)
+    mp_solo.on_session_end(solo_msgs)
+    mp_solo.shutdown()
+
+    st_solo = AuraStore(hermes_home=home)
+    rec_solo = st_solo.recall("src/solo.py", mode="anchor")
+    assert rec_solo["ok"] is True and rec_solo["count"] == 1
+    assert st_solo.leaf_count == 4  # ingested ONCE, idempotent on second sync_turn!
+    st_solo.close()
+
+    # 7. Atomic coupled LRU eviction: no orphan session_start_leaf left behind
+    st_ev = AuraStore(db_path=tmp_path / "evict.db")
+    st_ev.set_session_state("ev-1", 1, "snap1", overwrite=True, max_retained=2)
+    st_ev.set_session_state("ev-2", 2, "snap2", overwrite=True, max_retained=2)
+    st_ev.set_session_state("ev-3", 3, "snap3", overwrite=True, max_retained=2)
+    assert st_ev.get_session_state("ev-1") is None
+    assert st_ev.get_session_start_leaf("ev-1") is None
+    assert st_ev.get_session_snapshot("ev-1") is None
+    assert st_ev.get_session_state("ev-2") == {"start_leaf": 2, "snapshot": "snap2"}
+    assert st_ev.get_session_state("ev-3") == {"start_leaf": 3, "snapshot": "snap3"}
+    st_ev.close()
     mp.shutdown()
