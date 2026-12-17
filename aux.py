@@ -111,10 +111,11 @@ def _extract_response_text(result: Any) -> str:
 class AuxSummarizer:
     """Bounded, non-blocking background summarizer for folded Aura tree nodes."""
 
-    def __init__(self, llm_facade: Any = None) -> None:
+    def __init__(self, llm_facade: Any = None, *, max_concurrent: int = 2) -> None:
         self._llm = llm_facade
         self._inflight: set[tuple[str, int, int]] = set()
         self._lock = threading.Lock()
+        self._sem = threading.Semaphore(max(1, int(max_concurrent)))
 
     @property
     def available(self) -> bool:
@@ -211,13 +212,20 @@ class AuxSummarizer:
         slot: tuple[str, int, int],
     ) -> None:
         worker_store: Optional[AuraStore] = None
+        succeeded = False
         try:
-            worker_store = AuraStore(
-                db_path=db_path,
-                hermes_home=hermes_home,
-                config=config_override,
-            )
-            self.summarize_node_sync(worker_store, node)
+            with self._sem:
+                worker_store = AuraStore(
+                    db_path=db_path,
+                    hermes_home=hermes_home,
+                    config=config_override,
+                )
+                succeeded = self.summarize_node_sync(worker_store, node)
+                if succeeded:
+                    # Bottom-up wave: schedule newly ready parents/siblings under the active frontier
+                    next_ready = worker_store.list_ready_naps_bottom_up(limit=4)
+                    if next_ready:
+                        self.schedule(worker_store, next_ready)
         except Exception as exc:
             logger.debug("Aura aux worker error on L%d:%d: %s", node.level, node.idx, exc)
         finally:

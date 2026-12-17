@@ -186,7 +186,7 @@ class AuraContextEngine(ContextEngine):
                 store.catch_up_session(self._persistence, session_id or self._session_id)
             folded = store.fold_frontier(context_length=self.context_length)
             if folded:
-                self._aux.schedule(store, folded)
+                self._aux.schedule(store, store.list_ready_naps_bottom_up(limit=4))
         except Exception as exc:
             logger.debug("Aura on_session_end flush skipped: %s", exc)
         if self._store is not None:
@@ -247,22 +247,31 @@ class AuraContextEngine(ContextEngine):
             self.update_from_response(usage)
         if kwargs.get("interrupted") or kwargs.get("failed"):
             return
+        # Skip detached/background review agents (no bound session_id) so skill/memory reviewers never pollute the tree
+        if not self._session_id:
+            return
         try:
             store = self._get_store()
             ingested = 0
-            if self._persistence is not None and self._session_id:
+            if self._persistence is not None:
                 ingested = store.catch_up_session(self._persistence, self._session_id)
             elif messages:
                 turns = _split_turns_from_openai_messages(messages)
                 if turns:
                     last_turn = turns[-1]
-                    created = store.ingest_turn(self._session_id or "memory", last_turn)
+                    first_user = next(
+                        (str(m.get("content") or "") for m in last_turn if str(m.get("role") or "").lower() == "user"),
+                        "",
+                    )
+                    if first_user.lstrip().startswith("Review the conversation above and update"):
+                        return
+                    created = store.ingest_turn(self._session_id, last_turn)
                     if created is not None:
                         ingested = 1
             if ingested > 0:
                 folded = store.fold_frontier(context_length=self.context_length)
                 if folded:
-                    self._aux.schedule(store, folded)
+                    self._aux.schedule(store, store.list_ready_naps_bottom_up(limit=4))
         except Exception as exc:
             logger.debug("Aura on_turn_complete ingest failed: %s", exc)
 
@@ -312,7 +321,7 @@ class AuraContextEngine(ContextEngine):
 
         folded = store.fold_frontier(context_length=self.context_length)
         if folded:
-            self._aux.schedule(store, folded)
+            self._aux.schedule(store, store.list_ready_naps_bottom_up(limit=4))
 
         # Disjoint span selection: [S..C) when MemoryProvider already snapshotted [0..S), else [0..C)
         session_start = store.get_session_start_leaf(self._session_id) if self._session_id else None

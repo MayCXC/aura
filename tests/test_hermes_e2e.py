@@ -170,3 +170,68 @@ def test_real_hermes_dashboard_config_and_memory_manager_contracts(
     merged_text, _ = merge_vcc_nodes(ok_turn.vcc_text, ok_turn.vcc_index, synth_turn.vcc_text, synth_turn.vcc_index)
     assert "[IMPORTANT:" not in merged_text
     assert "Run status check" in merged_text
+
+    # 4. In-place upsert on growing mid-turn (same session_id, lo_msg_id) produces 1 leaf, not duplicates;
+    #    detached review turns (empty session_id) never pollute the tree; bottom-up readiness waits for L1 before L2
+    from aura.store import AuraStore
+    from aura.config import AuraConfig
+    from aura.engine import AuraContextEngine
+
+    st = AuraStore(db_path=tmp_path / "upsert.db", config=AuraConfig(frontier_high_bytes=4000, node_max_bytes=400))
+    st.ingest_turn("s1", [{"id": 10, "role": "user", "content": "Grow turn", "timestamp": 100.0}])
+    st.ingest_turn(
+        "s1",
+        [
+            {"id": 10, "role": "user", "content": "Grow turn", "timestamp": 100.0},
+            {"id": 11, "role": "assistant", "content": "Finished grow turn", "timestamp": 101.0},
+        ],
+    )
+    assert st.leaf_count == 1
+    assert "Finished grow turn" in (st.get_node(0, 0).vcc_text or "")
+
+    # Detached engine (no session_id) skips background skill-review prompts
+    eng = AuraContextEngine(db_path=tmp_path / "upsert.db")
+    eng.on_turn_complete([{"role": "user", "content": "Review the conversation above and update the skill library."}])
+    assert st.leaf_count == 1
+
+    # Add 23 more turns (~8KB > 4000B high -> folds to <=2000B with L2+ roots) -> bottom-up MUST yield L1 first, NOT L2!
+    for i in range(1, 24):
+        st.ingest_turn(
+            "s1",
+            [
+                {"id": 20 + 2 * i, "role": "user", "content": f"Turn {i} " + ("alpha beta gamma delta " * 10), "timestamp": 200.0 + i},
+                {"id": 21 + 2 * i, "role": "assistant", "content": f"Reply {i} " + ("epsilon zeta eta theta " * 10), "timestamp": 200.5 + i},
+            ],
+        )
+    st.fold_frontier()
+    assert any(lvl >= 2 for lvl, _ in st.get_frontier_parts())
+    ready_before = [(n.level, n.idx) for n in st.list_ready_naps_bottom_up(limit=16)]
+    assert ready_before and all(lvl == 1 for lvl, _ in ready_before)
+    for lvl, idx in ready_before:
+        st.apply_nap(lvl, idx, f"Summary L{lvl}:{idx}", source="aux")
+    ready_after = [(n.level, n.idx) for n in st.list_ready_naps_bottom_up(limit=16)]
+    assert any(lvl == 2 for lvl, _ in ready_after)
+    st.close()
+
+    # 5. Native plugin.yaml parses through Hermes's real parse_manifest_file with ZERO warnings
+    import logging
+    from hermes_cli.plugins_manifest import parse_manifest_file
+
+    warn_records: list[str] = []
+
+    class _WarnCapture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.levelno >= logging.WARNING:
+                warn_records.append(record.getMessage())
+
+    root_log = logging.getLogger()
+    cap = _WarnCapture()
+    root_log.addHandler(cap)
+    try:
+        manifest = parse_manifest_file(plugin_root / "plugin.yaml", plugin_root, "user", "")
+        assert manifest is not None
+        assert manifest.provides_tools == ["aura_zoom", "aura_recall", "aura_nap"]
+        assert "aura.aux_summary" in manifest.config_keys
+        assert warn_records == [], f"Unexpected manifest warnings: {warn_records}"
+    finally:
+        root_log.removeHandler(cap)

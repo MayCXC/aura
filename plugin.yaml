@@ -11,16 +11,20 @@ tags:
   - context-engine
   - sqlite
   - binary-tree
-capabilities:
-  provides_tools:
-    - aura_zoom
-    - aura_recall
-    - aura_nap
-  provides_hooks: []
-  provides_middleware: []
-  requires_env: []
+provides_tools:
+  - aura_zoom
+  - aura_recall
+  - aura_nap
+provides_hooks: []
+requires_env: []
 config_keys:
-  - aura
+  - aura.aux_summary
+  - aura.frontier_high_bytes
+  - aura.frontier_low_ratio
+  - aura.node_max_bytes
+  - aura.anchor_budget
+  - aura.aux_context_bytes
+  - aura.tool_preview_chars
 config_schema:
   frontier_high_bytes:
     type: int

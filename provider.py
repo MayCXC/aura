@@ -203,7 +203,7 @@ class AuraMemoryProvider(MemoryProvider):
                             ingested += 1
             folded = store.fold_frontier()
             if folded:
-                self._aux.schedule(store, folded)
+                self._aux.schedule(store, store.list_ready_naps_bottom_up(limit=4))
             total = store.leaf_count
             return (
                 f"aura_checkpoint: leaves=0..{max(0, total - 1)} "

@@ -504,6 +504,41 @@ class AuraStore:
                 if proj.hi_msg_id <= cursor:
                     return None
 
+            # Upsert in-place if this turn's opening (session_id, lo_msg_id) was already ingested mid-turn
+            if proj.lo_msg_id > 0:
+                existing_row = self._conn.execute(
+                    "SELECT idx, hi_msg_id FROM nodes WHERE level = 0 AND session_id = ? AND lo_msg_id = ?",
+                    (proj.session_id, proj.lo_msg_id),
+                ).fetchone()
+                if existing_row is not None:
+                    existing_idx = int(existing_row[0])
+                    if int(existing_row[1]) >= proj.hi_msg_id and not skip_cursor_check:
+                        return None
+                    updated = TreeNode(
+                        level=0,
+                        idx=existing_idx,
+                        lo_leaf=existing_idx,
+                        hi_leaf=existing_idx,
+                        session_id=proj.session_id,
+                        lo_msg_id=proj.lo_msg_id,
+                        hi_msg_id=proj.hi_msg_id,
+                        ts_start=proj.ts_start,
+                        ts_end=proj.ts_end,
+                        vcc_text=proj.vcc_text,
+                        vcc_index=proj.vcc_index,
+                        nap_summary=None,
+                        nap_source=None,
+                        nap_due=False,
+                    )
+                    self._upsert_node(updated)
+                    self._replace_segments(existing_idx, proj.session_id, proj.segments)
+                    self._refresh_ancestors(existing_idx)
+                    if proj.hi_msg_id > 0:
+                        self._set_session_cursor(session_id, proj.hi_msg_id, proj.ts_end)
+                    if commit:
+                        self._conn.commit()
+                    return updated
+
             leaf_idx = self.leaf_count
             node = TreeNode(
                 level=0,
@@ -533,6 +568,58 @@ class AuraStore:
             if commit:
                 self._conn.commit()
             return node
+
+    def _replace_segments(self, leaf_idx: int, session_id: str, segments: Sequence[RoleSegment]) -> None:
+        if self._fts_enabled:
+            old_ids = [
+                int(r[0])
+                for r in self._conn.execute("SELECT rowid FROM segments WHERE leaf_idx = ?", (leaf_idx,)).fetchall()
+            ]
+            for seg_id in old_ids:
+                self._conn.execute("DELETE FROM segments_fts WHERE rowid = ?", (seg_id,))
+        self._conn.execute("DELETE FROM segments WHERE leaf_idx = ?", (leaf_idx,))
+        self._insert_segments(leaf_idx, session_id, segments)
+
+    def _refresh_ancestors(self, leaf_idx: int) -> None:
+        """Recompute deterministic vcc_text/vcc_index on any existing parent nodes covering ``leaf_idx``."""
+        cfg = self.config()
+        level = 1
+        idx = leaf_idx // 2
+        while True:
+            existing = self.get_node(level, idx)
+            if existing is None:
+                break
+            left = self.get_node(level - 1, 2 * idx)
+            right = self.get_node(level - 1, 2 * idx + 1)
+            if left is None or right is None:
+                break
+            merged_text, merged_index = merge_vcc_nodes(
+                left.display_text,
+                left.vcc_index,
+                right.display_text,
+                right.vcc_index,
+                node_max_bytes=cfg.node_max_bytes,
+                anchor_budget=cfg.anchor_budget,
+            )
+            refreshed = TreeNode(
+                level=level,
+                idx=idx,
+                lo_leaf=left.lo_leaf,
+                hi_leaf=right.hi_leaf,
+                session_id=right.session_id,
+                lo_msg_id=left.lo_msg_id,
+                hi_msg_id=right.hi_msg_id,
+                ts_start=left.ts_start or right.ts_start,
+                ts_end=right.ts_end or left.ts_end,
+                vcc_text=merged_text,
+                vcc_index=merged_index,
+                nap_summary=existing.nap_summary,
+                nap_source=existing.nap_source,
+                nap_due=existing.nap_due,
+            )
+            self._upsert_node(refreshed)
+            level += 1
+            idx //= 2
 
     def _insert_segments(self, leaf_idx: int, session_id: str, segments: Sequence[RoleSegment]) -> None:
         for seg in segments:
@@ -755,20 +842,53 @@ class AuraStore:
 
     # -- Nap updates (main > aux > det) ---------------------------------------
 
-    def list_frontier_nap_due(self, *, limit: int = 8) -> list[TreeNode]:
-        """Return folded branch nodes currently on the active frontier awaiting a semantic nap."""
+    def list_ready_naps_bottom_up(self, *, limit: int = 8) -> list[TreeNode]:
+        """Return lowest-level un-napped internal nodes under folded frontier branches whose children are ready.
+
+        Mirrors UniiChat/OptMem bottom-up tree compression: a parent ``(l, i)`` is ready
+        only when ``l == 1`` (children are ``L0`` leaves) or both children ``(l-1, 2i)``
+        and ``(l-1, 2i+1)`` already carry a semantic ``nap_summary``, so high-level nodes
+        never summarize over un-napped deterministic ``opening -> closing`` placeholders.
+        """
         with self._lock:
             parts = self.get_frontier_parts()
-            due: list[TreeNode] = []
-            for lvl, idx in parts:
-                if lvl < 1:
-                    continue
+            folded_roots = [(lvl, idx) for lvl, idx in parts if lvl >= 1]
+            if not folded_roots:
+                return []
+            ready: list[TreeNode] = []
+            seen: set[tuple[int, int]] = set()
+
+            def _collect_ready(lvl: int, idx: int) -> None:
+                if len(ready) >= limit or lvl < 1 or (lvl, idx) in seen:
+                    return
+                seen.add((lvl, idx))
                 node = self.get_node(lvl, idx)
-                if node is not None and node.nap_due and node.nap_summary is None:
-                    due.append(node)
-                    if len(due) >= limit:
-                        break
-            return due
+                if node is None or node.nap_summary is not None:
+                    return
+                if lvl == 1:
+                    ready.append(node)
+                    return
+                left = self.get_node(lvl - 1, 2 * idx)
+                right = self.get_node(lvl - 1, 2 * idx + 1)
+                if left is None or right is None:
+                    return
+                if left.nap_summary is not None and right.nap_summary is not None:
+                    ready.append(node)
+                    return
+                if left.nap_summary is None:
+                    _collect_ready(lvl - 1, 2 * idx)
+                if right.nap_summary is None:
+                    _collect_ready(lvl - 1, 2 * idx + 1)
+
+            for r_lvl, r_idx in folded_roots:
+                _collect_ready(r_lvl, r_idx)
+                if len(ready) >= limit:
+                    break
+            return ready
+
+    def list_frontier_nap_due(self, *, limit: int = 8) -> list[TreeNode]:
+        """Return folded branch nodes currently on the active frontier awaiting a semantic nap."""
+        return self.list_ready_naps_bottom_up(limit=limit)
 
     def list_nap_due(self, *, limit: int = 8) -> list[TreeNode]:
         with self._lock:
