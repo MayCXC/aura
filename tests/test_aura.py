@@ -400,13 +400,24 @@ def test_disjoint_system_prompt_and_compress_role_alternation(tmp_path: Path) ->
     for a, b in zip(non_sys, non_sys[1:]):
         assert not (a == b and a in {"user", "assistant"}), f"Consecutive {a} roles: {non_sys}"
 
-    # read_memory_notes bridge works + STORAGE_PROVIDER config round-trip writes NO files outside data.db
+    # read_memory_notes bridge works + STORAGE_PROVIDER config round-trip matches Hermes's
+    # {"values": ..., "placeholders": ...} contract and writes NO files outside data.db
     notes = provider.read_memory_notes()
     assert "Aura Memory Tree Frontier" in notes
     provider.write_config_fields({"frontier_high_bytes": "48000", "aux_summary": "true"}, str(home))
     fields = provider.read_config_fields(str(home))
-    assert fields["frontier_high_bytes"] == "48000"
-    assert fields["aux_summary"] == "true"
+    assert isinstance(fields, dict) and set(fields.keys()) == {"values", "placeholders"}
+    assert fields["values"]["frontier_high_bytes"] == 48000
+    assert fields["values"]["aux_summary"] is True
+
+    # Clearing a field with None reverts it cleanly to config/default
+    provider.write_config_fields({"aux_summary": None}, str(home))
+    fields_after_clear = provider.read_config_fields(str(home))
+    assert fields_after_clear["values"]["aux_summary"] is False
+
+    # Re-enable with native bool (exact type sent by Hermes Dashboard _write_provider_own)
+    provider.write_config_fields({"aux_summary": True}, str(home))
+    assert provider.read_config_fields(str(home))["values"]["aux_summary"] is True
 
     data_files = sorted(p.name for p in (home / "plugin-data" / "aura").iterdir() if not p.name.endswith(("-wal", "-shm")))
     assert data_files == ["data.db"]

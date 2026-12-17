@@ -217,7 +217,7 @@ class AuraMemoryProvider(MemoryProvider):
         store = AuraStore(hermes_home=hermes_home)
         try:
             cfg = store.config()
-            return {k: str(v).lower() if isinstance(v, bool) else str(v) for k, v in cfg.to_field_dict().items()}
+            return {"values": cfg.to_field_dict(), "placeholders": {}}
         finally:
             store.close()
 

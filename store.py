@@ -299,7 +299,13 @@ class AuraStore:
     def write_config_overrides(self, values: Mapping[str, Any]) -> dict[str, Any]:
         with self._lock:
             current = self.read_config_overrides()
-            parsed = parse_editable_overrides(values)
+            non_null: dict[str, Any] = {}
+            for k, v in values.items():
+                if v is None:
+                    current.pop(k, None)
+                else:
+                    non_null[k] = v
+            parsed = parse_editable_overrides(non_null)
             current.update(parsed)
             self._set_meta("config_overrides", json.dumps(current, sort_keys=True))
             self._conn.commit()
