@@ -428,6 +428,41 @@ class AuraStore:
             except ValueError:
                 return None
 
+    def get_session_snapshot(self, session_id: str) -> Optional[str]:
+        """Return the persisted byte-stable ``[0..S)`` frontier snapshot for ``session_id``, if any."""
+        if not session_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM meta WHERE key = ?",
+                (f"session_snapshot:{session_id}",),
+            ).fetchone()
+            return str(row[0]) if row is not None else None
+
+    def set_session_snapshot(self, session_id: str, snapshot: str, *, max_retained: int = 16) -> None:
+        """Persist the exact ``[0..S)`` frontier snapshot once per session for prefix-cache stability across restarts."""
+        if not session_id:
+            return
+        key = f"session_snapshot:{session_id}"
+        with self._lock:
+            exists = self._conn.execute("SELECT 1 FROM meta WHERE key = ?", (key,)).fetchone()
+            if exists is not None:
+                return
+            self._set_meta(key, snapshot)
+            # Prune oldest retained snapshots beyond max_retained so meta stays bounded
+            raw_order = self._get_meta("session_snapshot_order", "[]")
+            try:
+                order = [str(s) for s in json.loads(raw_order) if isinstance(s, str)]
+            except Exception:
+                order = []
+            order = [s for s in order if s != session_id]
+            order.append(session_id)
+            while len(order) > max(1, int(max_retained)):
+                evict = order.pop(0)
+                self._conn.execute("DELETE FROM meta WHERE key = ?", (f"session_snapshot:{evict}",))
+            self._set_meta("session_snapshot_order", json.dumps(order))
+            self._conn.commit()
+
     def highest_leaf_before_msg_id(self, session_id: str, before_msg_id: int) -> Optional[int]:
         """Return the highest ``L0`` leaf index for ``session_id`` whose ``lo_msg_id < before_msg_id``."""
         if not session_id or before_msg_id <= 0:
@@ -1875,7 +1910,7 @@ class AuraStore:
             }
 
     def export_memory_notes(self) -> str:
-        """Read-only digest for Hermes's ``MemoryProvider.read_memory_notes()`` (memory-wiki bridge)."""
+        """Return a read-only Markdown digest of the active Aura frontier."""
         frontier = self.render_frontier(include_reduce_hint=False)
         if not frontier:
             return ""

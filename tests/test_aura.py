@@ -620,16 +620,20 @@ def test_level_triggered_drain_backoff_and_compaction_foveation(tmp_path: Path) 
     p1 = AuraMemoryProvider()
     p1.initialize("sess-3", hermes_home=str(home))
     assert p1._session_start_leaf == 4
+    snap_before_restart = p1.system_prompt_block()
 
-    # Ingest 2 turns in session-3, then resume session-3 -> session_start_leaf MUST stay 4 (not clobbered to 6!)
+    # Ingest 2 turns in session-3 AND mutate an older summary, then resume session-3 ->
+    # both session_start_leaf AND system_prompt_block MUST stay byte-identical (prefix cache hit!)
     s = AuraStore(hermes_home=home)
     s.ingest_turn("sess-3", [FakeRow(id=10, session_id="sess-3", role="user", content="Sess3 turn A")])
     s.ingest_turn("sess-3", [FakeRow(id=11, session_id="sess-3", role="user", content="Sess3 turn B")])
+    s.apply_reduction(1, 0, "Updated summary after session-3 started.", source="main")
     s.close()
 
     p2 = AuraMemoryProvider()
     p2.initialize("sess-3", hermes_home=str(home))
     assert p2._session_start_leaf == 4
+    assert p2.system_prompt_block() == snap_before_restart
 
     # Compress with uningested tail turns + focus_topic="hyperbolic":
     # [S..C) MUST include leaves 4..5 (never empty!) AND surface L1:0 under Relevant Prior Context
@@ -653,7 +657,7 @@ def test_level_triggered_drain_backoff_and_compaction_foveation(tmp_path: Path) 
     assert "In-Session Aura Tree Frontier" in summary_text
     assert "Sess3 turn A" in summary_text
     assert "Relevant Prior Context" in summary_text
-    assert "Derived hyperbolic secant scroll law" in summary_text
+    assert "Updated summary after session-3 started." in summary_text
 
     # Verify AuxSummarizer backoff cooldown prevents immediate re-dispatch after failure
     class _FailingLlm:

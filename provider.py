@@ -5,7 +5,7 @@ Owns the static cross-session half of Aura:
   frontier once per session (surviving even mid-session compaction in cache).
 - ``on_pre_compress()``: API v2 fail-closed checkpoint that commits any
   un-indexed turns into ``aura.db`` before ``ContextEngine.compress()`` folds.
-- ``read_memory_notes()``: read-only digest for Hermes's ``memory-wiki`` bridge.
+- ``read_memory_notes()``: read-only Markdown digest of the active frontier.
 - ``read_config_fields()`` / ``write_config_fields()`` / ``get_status_config()``:
   native Hermes CLI & Dashboard settings integration (``STORAGE_PROVIDER``).
 - Exposes ``aura_zoom``, ``aura_recall``, ``aura_reduce``.
@@ -129,23 +129,27 @@ class AuraMemoryProvider(MemoryProvider):
                 except Exception as exc:
                     logger.debug("Aura initial state.db replay skipped: %s", exc)
 
-        # Snapshot [0..S) frontier ONCE for byte-stable system_prompt_block().
-        # Preserve original session_start_leaf on gateway restart/resume of the same session_id.
-        existing_start = (
-            store.get_session_start_leaf(self._session_id)
-            if self._session_id and self._agent_context not in _NON_PRIMARY_CONTEXTS
-            else None
-        )
+        # Snapshot [0..S) frontier ONCE per session for byte-stable system_prompt_block().
+        # Persisting the snapshot preserves identical prefix bytes across gateway restarts / session resumes.
+        is_primary = self._agent_context not in _NON_PRIMARY_CONTEXTS
+        existing_start = store.get_session_start_leaf(self._session_id) if (self._session_id and is_primary) else None
+        saved_snapshot = store.get_session_snapshot(self._session_id) if (self._session_id and is_primary) else None
+
         self._session_start_leaf = existing_start if existing_start is not None else store.leaf_count
-        if self._session_id and self._agent_context not in _NON_PRIMARY_CONTEXTS:
+        if self._session_id and is_primary:
             store.set_session_start_leaf(self._session_id, self._session_start_leaf, overwrite=False)
 
-        frontier = store.render_frontier(
-            lo_leaf=0,
-            hi_leaf=(self._session_start_leaf - 1) if self._session_start_leaf > 0 else -1,
-            include_reduce_hint=True,
-        )
-        self._system_block_snapshot = f"{_FRONTIER_HEADER}\n\n{frontier}" if frontier else ""
+        if saved_snapshot is not None:
+            self._system_block_snapshot = saved_snapshot
+        else:
+            frontier = store.render_frontier(
+                lo_leaf=0,
+                hi_leaf=(self._session_start_leaf - 1) if self._session_start_leaf > 0 else -1,
+                include_reduce_hint=True,
+            )
+            self._system_block_snapshot = f"{_FRONTIER_HEADER}\n\n{frontier}" if frontier else ""
+            if self._session_id and is_primary:
+                store.set_session_snapshot(self._session_id, self._system_block_snapshot)
 
         # Level-triggered background catch-up when aux_summary is enabled (never mutates active snapshot)
         if self._agent_context not in _NON_PRIMARY_CONTEXTS:
@@ -234,7 +238,7 @@ class AuraMemoryProvider(MemoryProvider):
         )
 
     def read_memory_notes(self) -> str:
-        """Read-only digest for Hermes's ``memory-wiki`` provider-agnostic bridge."""
+        """Return a read-only Markdown digest of the active Aura frontier."""
         try:
             store = self._open_store()
             return store.export_memory_notes()

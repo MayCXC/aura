@@ -22,8 +22,7 @@ AUX_TASK_DESCRIPTION = (
     "Optional background semantic summaries for folded Aura binary-tree memory nodes."
 )
 
-# Defaults derived from UniiChat (NODE=512), OptMem/VCC (~8K-token working frontier),
-# and Gemini-4 Neon first-100K conservation.
+# Defaults: ~8K-token working frontier (32 KB -> 16 KB fold) with <= 512B variable-length nodes.
 DEFAULT_FRONTIER_HIGH_BYTES = 32_000
 DEFAULT_FRONTIER_LOW_RATIO = 0.5
 DEFAULT_NODE_MAX_BYTES = 512
