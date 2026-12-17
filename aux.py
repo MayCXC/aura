@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import Any, Sequence
+from typing import Any, Optional, Sequence
 
 from .config import AUX_TASK_DESCRIPTION, AUX_TASK_DISPLAY_NAME, AUX_TASK_NAME, PLUGIN_NAME
 from .extract import one_line
@@ -126,7 +126,10 @@ class AuxSummarizer:
         if not cfg.aux_summary or not self.available:
             return 0
         scheduled = 0
-        db_key = str(store.db_path)
+        db_path = store.db_path
+        hermes_home = store._hermes_home
+        cfg_override = store._config_override
+        db_key = str(db_path)
         for node in nodes:
             if node.level < 1 or node.nap_summary is not None:
                 continue
@@ -136,7 +139,9 @@ class AuxSummarizer:
                     continue
                 self._inflight.add(slot)
             _spawn_thread(
-                lambda n=node, s=slot: self._run_one(store, n, s),
+                lambda n=node, s=slot, p=db_path, h=hermes_home, co=cfg_override: self._run_one(
+                    p, h, co, n, s
+                ),
                 name=f"aura-aux-L{node.level}-{node.idx}",
             )
             scheduled += 1
@@ -197,11 +202,29 @@ class AuxSummarizer:
         # Level 3: deterministic vcc_index rollup remains live (nap_due stays 1)
         return False
 
-    def _run_one(self, store: AuraStore, node: TreeNode, slot: tuple[str, int, int]) -> None:
+    def _run_one(
+        self,
+        db_path: Any,
+        hermes_home: Any,
+        config_override: Any,
+        node: TreeNode,
+        slot: tuple[str, int, int],
+    ) -> None:
+        worker_store: Optional[AuraStore] = None
         try:
-            self.summarize_node_sync(store, node)
+            worker_store = AuraStore(
+                db_path=db_path,
+                hermes_home=hermes_home,
+                config=config_override,
+            )
+            self.summarize_node_sync(worker_store, node)
         except Exception as exc:
             logger.debug("Aura aux worker error on L%d:%d: %s", node.level, node.idx, exc)
         finally:
+            if worker_store is not None:
+                try:
+                    worker_store.close()
+                except Exception:
+                    pass
             with self._lock:
                 self._inflight.discard(slot)

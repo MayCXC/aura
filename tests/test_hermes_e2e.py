@@ -75,3 +75,98 @@ def test_real_hermes_dual_slot_loaders_and_isolation(tmp_path: Path, monkeypatch
     non_wal = sorted(p.name for p in data_dir.iterdir() if not p.name.endswith(("-wal", "-shm")))
     assert non_wal == ["data.db"]
     mp2.shutdown()
+
+
+def test_real_hermes_dashboard_config_and_memory_manager_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise Aura through Hermes's REAL dashboard router and MemoryManager (zero mocked host shapes)."""
+    try:
+        from agent.memory_manager import MemoryManager
+        from agent.plugin_llm import PluginLlmCompleteResult
+        from hermes_cli.web_routers.memory_providers import _declared_provider_payload, _write_provider_own
+        from plugins.memory import load_memory_provider
+        from plugins.memory.config_schema import get_provider_config_schema
+    except ImportError:
+        pytest.skip("hermes-agent not on PYTHONPATH")
+
+    home = tmp_path / "hermes_home"
+    plugins_dir = home / "plugins"
+    plugins_dir.mkdir(parents=True)
+    plugin_root = Path(__file__).resolve().parent.parent
+    os.symlink(plugin_root, plugins_dir / "aura")
+    (home / "config.yaml").write_text(
+        "memory:\n  provider: aura\ncontext:\n  engine: aura\ncompression:\n  threshold: 0.8\n  protect_first_n: 0\n  protect_last_n: 20\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    # 1. Real Hermes Web Dashboard STORAGE_PROVIDER contract round-trip
+    schema = get_provider_config_schema("aura")
+    assert schema is not None
+    initial = {f["key"]: f for f in _declared_provider_payload(schema)["fields"]}
+    assert initial["aux_summary"]["value"] == "false"
+
+    _write_provider_own(schema, {"aux_summary": "true", "frontier_high_bytes": "40000"})
+    after_save = {f["key"]: f for f in _declared_provider_payload(schema)["fields"]}
+    assert after_save["aux_summary"]["value"] == "true"
+    assert after_save["aux_summary"]["is_set"] is True
+    assert after_save["frontier_high_bytes"]["value"] == "40000"
+
+    # Empty submission clears override back to config.yaml/default
+    _write_provider_own(schema, {"aux_summary": ""})
+    after_clear = {f["key"]: f for f in _declared_provider_payload(schema)["fields"]}
+    assert after_clear["aux_summary"]["value"] == "false"
+
+    # 2. Real Hermes MemoryManager driving initialize_all, on_pre_compress(v2), tool dispatch, sync, shutdown
+    mp = load_memory_provider("aura")
+    assert mp is not None
+    mgr = MemoryManager()
+    mgr.add_provider(mp)
+    mgr.initialize_all("sess-mgr", hermes_home=str(home))
+    assert mgr.supports_pre_compress_checkpoint(2) is True
+    cp = mgr.on_pre_compress(
+        [
+            {"role": "user", "content": "Investigate PR #420"},
+            {"role": "assistant", "content": "Checked PR #420."},
+        ],
+        require_checkpoint=True,
+        checkpoint_api_version=2,
+    )
+    assert "aura_checkpoint:" in cp
+    mgr.shutdown_all()
+
+    # 3. Verify extract.py error classifier & synthetic notice filtering against real Hermes JSON shapes
+    from aura.extract import merge_vcc_nodes, project_turn
+    from aura.aux import _extract_response_text
+
+    res = PluginLlmCompleteResult(text="Merged summary line", provider="gemini", model="gemini-4-carbon", agent_id="default")
+    assert _extract_response_text(res) == "Merged summary line"
+
+    ok_turn = project_turn(
+        "sess-err",
+        [
+            {"id": 1, "role": "user", "content": "Run status check", "timestamp": 1000.0},
+            {"id": 2, "role": "tool", "tool_name": "terminal", "content": '{"output": "", "exit_code": 0, "error": null}', "timestamp": 1001.0},
+        ],
+    )
+    assert ok_turn.vcc_index["errors"] == []
+
+    err_turn = project_turn(
+        "sess-err",
+        [
+            {"id": 3, "role": "user", "content": "Run broken check", "timestamp": 1002.0},
+            {"id": 4, "role": "tool", "tool_name": "terminal", "content": '{"output": "", "exit_code": 1, "error": "boom"}', "timestamp": 1003.0},
+        ],
+    )
+    assert len(err_turn.vcc_index["errors"]) == 1
+
+    synth_turn = project_turn(
+        "sess-err",
+        [
+            {"id": 5, "role": "user", "content": "[IMPORTANT: Background process proc_1 completed normally]", "timestamp": 1004.0},
+        ],
+    )
+    merged_text, _ = merge_vcc_nodes(ok_turn.vcc_text, ok_turn.vcc_index, synth_turn.vcc_text, synth_turn.vcc_index)
+    assert "[IMPORTANT:" not in merged_text
+    assert "Run status check" in merged_text

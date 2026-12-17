@@ -137,6 +137,31 @@ class AuraMemoryProvider(MemoryProvider):
         )
         self._system_block_snapshot = f"{_FRONTIER_HEADER}\n\n{frontier}" if frontier else ""
 
+        # Non-blocking catch-up for folded frontier nodes when aux_summary is enabled (never mutates active snapshot)
+        if self._agent_context not in _NON_PRIMARY_CONTEXTS:
+            pending = store.list_frontier_nap_due(limit=8)
+            if pending:
+                self._aux.schedule(store, pending)
+
+    def sync_turn(
+        self,
+        user_content: str,
+        assistant_content: str,
+        *,
+        session_id: str = "",
+        **kwargs: Any,
+    ) -> None:
+        """Schedule background aux_summary catch-up for any newly folded frontier nodes (non-blocking)."""
+        if self._agent_context in _NON_PRIMARY_CONTEXTS:
+            return
+        try:
+            store = self._open_store()
+            pending = store.list_frontier_nap_due(limit=4)
+            if pending:
+                self._aux.schedule(store, pending)
+        except Exception as exc:
+            logger.debug("Aura sync_turn aux schedule skipped: %s", exc)
+
     def system_prompt_block(self) -> str:
         """Return the session-snapshotted ``[0..S)`` frontier (100% cache-stable)."""
         return self._system_block_snapshot

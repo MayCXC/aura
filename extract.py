@@ -41,6 +41,20 @@ _FILE_PATH_RE = re.compile(
     r"(?:(?:/[A-Za-z0-9._-]+){2,}|(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8})(?::\d+)?"
 )
 _EXIT_ERR_RE = re.compile(r"\bexit(?:_code| code)?[=:\s]+([1-9][0-9]*)\b", re.IGNORECASE)
+_JSON_NONNULL_ERR_RE = re.compile(r'"error"\s*:\s*(?!null\b|false\b|""\s*[,}\s])', re.IGNORECASE)
+_SYNTHETIC_USER_PREFIXES = (
+    "[async delegation",
+    "[important:",
+    "[out-of-band user message",
+    "[context compaction",
+    "[still in progress",
+    "[internal notification",
+)
+
+
+def _is_synthetic_user_notice(text: str) -> bool:
+    low = (text or "").lstrip().lower()
+    return any(low.startswith(prefix) for prefix in _SYNTHETIC_USER_PREFIXES)
 
 _NON_TEXT_PART_TYPES = frozenset({"image", "image_url", "input_image", "audio", "input_audio"})
 _PATH_ARG_KEYS = ("path", "file_path", "target_path", "filename", "workdir")
@@ -331,12 +345,14 @@ def project_turn(
             for m in _SPILL_PATH_RE.finditer(content):
                 spill_refs.append(m.group(1).rstrip(".,;:"))
             raw_anchor_pool.append(content[:1500])
-            # Detect errors/non-zero exits deterministically
+            # Detect errors/non-zero exits deterministically (never treat JSON "error": null / false / "" as an error)
+            head800 = content[:800]
+            head400 = content[:400]
             is_err = (
-                bool(_EXIT_ERR_RE.search(content[:800]))
-                or "traceback (most recent call last)" in content[:800].lower()
-                or '"error":' in content[:400].lower()
-                or content.lstrip().lower().startswith("error")
+                bool(_EXIT_ERR_RE.search(head800))
+                or "traceback (most recent call last)" in head800.lower()
+                or bool(_JSON_NONNULL_ERR_RE.search(head400))
+                or head400.lstrip().lower().startswith("error")
             )
             preview = one_line(content, 240) if content else ""
             if is_err and preview:
@@ -426,10 +442,15 @@ def merge_vcc_nodes(
 
     r_asks = list(right_index.get("user_asks") or [])
     l_asks = list(left_index.get("user_asks") or [])
-    # Preserve opening ask (earliest) and closing ask (latest) so multi-level rollups never collapse to turn 0
-    opening_ask = l_asks[0] if l_asks else (r_asks[0] if r_asks else "")
-    closing_ask = r_asks[-1] if r_asks else (l_asks[-1] if l_asks else "")
-    user_asks = _dedupe_bounded([a for a in (opening_ask, closing_ask) if a] + r_asks[-2:] + l_asks[1:], 3)
+    # Prefer genuine human asks over synthetic gateway/delegation banners when summarizing multi-turn trajectories
+    l_human = [a for a in l_asks if not _is_synthetic_user_notice(a)]
+    r_human = [a for a in r_asks if not _is_synthetic_user_notice(a)]
+    opening_ask = (l_human[0] if l_human else (r_human[0] if r_human else (l_asks[0] if l_asks else (r_asks[0] if r_asks else ""))))
+    closing_ask = (r_human[-1] if r_human else (l_human[-1] if l_human else (r_asks[-1] if r_asks else (l_asks[-1] if l_asks else ""))))
+    user_asks = _dedupe_bounded(
+        [a for a in (opening_ask, closing_ask) if a] + r_human[-2:] + l_human[1:] + r_asks[-1:],
+        3,
+    )
 
     sessions = _dedupe_bounded(
         list(left_index.get("sessions") or []) + list(right_index.get("sessions") or []),

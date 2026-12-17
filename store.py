@@ -755,6 +755,21 @@ class AuraStore:
 
     # -- Nap updates (main > aux > det) ---------------------------------------
 
+    def list_frontier_nap_due(self, *, limit: int = 8) -> list[TreeNode]:
+        """Return folded branch nodes currently on the active frontier awaiting a semantic nap."""
+        with self._lock:
+            parts = self.get_frontier_parts()
+            due: list[TreeNode] = []
+            for lvl, idx in parts:
+                if lvl < 1:
+                    continue
+                node = self.get_node(lvl, idx)
+                if node is not None and node.nap_due and node.nap_summary is None:
+                    due.append(node)
+                    if len(due) >= limit:
+                        break
+            return due
+
     def list_nap_due(self, *, limit: int = 8) -> list[TreeNode]:
         with self._lock:
             rows = self._conn.execute(

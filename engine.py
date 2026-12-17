@@ -319,7 +319,7 @@ class AuraContextEngine(ContextEngine):
         lo_leaf = session_start if session_start is not None else 0
         # Exclude turns still sitting verbatim in `tail` from the compacted frontier summary
         tail_turn_count = sum(1 for m in tail if str(m.get("role") or "").strip().lower() == "user")
-        hi_leaf = max(lo_leaf, store.leaf_count - 1 - tail_turn_count) if store.leaf_count > 0 else -1
+        hi_leaf = (store.leaf_count - 1 - tail_turn_count) if store.leaf_count > 0 else -1
 
         cfg = store.config()
         frontier_budget = cfg.effective_frontier_high(self.context_length)
