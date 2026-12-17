@@ -1,8 +1,8 @@
 name: aura
-version: 0.1.0
+version: 0.2.0
 manifest_version: 2
 api_version: 1
-description: Unified binary-tree memory and context engine plugin for Hermes Agent (deterministic VCC indices + UniiChat/OptMem binary tree + Voltropy LCM escalation/scoping + Porter FTS5 over SQLite).
+description: Unified binary-tree memory and context engine plugin for Hermes Agent (deterministic anchor indices + append-only MMR binary tree + Porter FTS5 over SQLite).
 license: BSD-3-Clause
 homepage: https://github.com/MayCXC/aura
 requires_hermes: ">=0.23.0"
@@ -14,7 +14,7 @@ tags:
 provides_tools:
   - aura_zoom
   - aura_recall
-  - aura_nap
+  - aura_reduce
 provides_hooks: []
 requires_env: []
 config_keys:
@@ -45,12 +45,12 @@ config_schema:
   aux_summary:
     type: bool
     default: false
-    description: Opt-in background semantic pair-merges via Hermes auxiliary task aura_summary (default off; main model uses aura_nap).
+    description: Opt-in background semantic reductions via Hermes auxiliary task aura_summary (default off; main model uses aura_reduce).
   aux_context_bytes:
     type: int
     default: 16000
-    description: Maximum surrounding frontier bytes passed to background aux_summary merges when enabled.
+    description: Maximum surrounding frontier bytes passed to background aux_summary reductions when enabled.
   tool_preview_chars:
     type: int
     default: 300
-    description: Bounded tool-result preview width returned by aura_zoom(0, i) V_ui view before V_full msg_id drill-down.
+    description: Bounded tool-result preview width returned by aura_zoom(0, i) before full msg_id drill-down.

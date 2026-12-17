@@ -14,33 +14,34 @@ duplication, zero files outside SQLite, zero external Python dependencies).
   logical user turn (`PromptPage` / `TranscriptRow` group). Live ingestion
   (`ContextEngine.on_turn_complete`) and historical catch-up (`hermes aura replay`)
   run the exact same idempotent `ingest_turn()` pipeline over `persistence.messages`.
-- **Woven deterministic VCC indices + optional semantic `nap` overlay:** Every
-  node `L<level>:<idx>` permanently carries an immutable deterministic `vcc_index`
+- **Woven deterministic `anchor_index` + optional semantic reduction overlay:** Every
+  node `L<level>:<idx>` permanently carries an immutable deterministic `anchor_index`
   (exact anchors, touched file paths, `cache/pruned/...` spill refs, error lines,
   dates, `(session_id, lo_msg_id..hi_msg_id)`). Merged nodes (`level >= 1`) can
-  additionally receive a `<= 512B` semantic `nap_summary` via main-model
-  `aura_nap` or opt-in background `aux_summary` (`main > aux > det` precedence,
-  Three-Level Convergence Escalation).
+  additionally receive a `<= 512B` semantic `reduced_summary` via main-model
+  `aura_reduce` or opt-in level-triggered background `aux_summary` (`main > aux > det`
+  precedence, Three-Level Convergence Escalation, per-node retry backoff).
 - **Disjoint cache-preserving prompt layout:**
   - Static permanent rules stay in Hermes's built-in `SOUL.md` / `MEMORY.md` / `USER.md`.
   - `[0..S)` (cross-session history before this session started) is snapshotted
     once in `MemoryProvider.system_prompt_block()` (`32 KB -> 16 KB` frontier,
     ~4K-8K tokens, surviving even mid-session compaction in prompt cache).
   - `[S..C)` (turns compacted mid-session) folds into the same binary tree via
-    `ContextEngine.compress()` after v2 fail-closed `MemoryProvider.on_pre_compress()`.
+    `ContextEngine.compress()` after v2 fail-closed `MemoryProvider.on_pre_compress()`,
+    with optional zero-cache-cost compaction-boundary foveation for `focus_topic`.
   - `[C..now]` remains verbatim OpenAI `messages[]`.
 
 ## Tools
 
-- `aura_zoom(level, idx, msg_id?, full?)`: Splits `level > 0` into its two
-  children; on `level == 0` returns bounded VCC `V_ui` with `[#msg_id]` pointers
-  and resolves verbatim `V_full` via `msg_id`.
-- `aura_recall(query, mode="fts"|"regex", level?, idx?, role?, limit?)`:
-  Porter-stemmed FTS5 (`tokenize='porter unicode61'`) and regex search with
-  optional subtree scoping (`level`, `idx`) and semantic role filtering
-  (`user | assistant | tool_call | tool_result`), returning each hit's covering
-  frontier node and exact zoom coordinates.
-- `aura_nap(level, idx, summary)`: Writes or refines the semantic summary line
+- `aura_zoom(level, idx, depth?, msg_id?, full?)`: Expands `level > 0` by `depth`
+  levels (`1..3`, up to 8 descendants in one call); on `level == 0` returns a bounded
+  `preview` with `[#msg_id]` pointers and resolves `full` messages via `msg_id` or `full=true`.
+- `aura_recall(query, mode="fts"|"regex"|"anchor", level?, idx?, role?, limit?)`:
+  Hybrid Porter-stemmed FTS5 (`tokenize='porter unicode61'`), regex, and exact
+  `anchor_index` search with per-leaf diversity capping, guaranteed chapter-summary
+  slots, optional subtree scoping (`level`, `idx`), and role filtering
+  (`user | assistant | tool_call | tool_result | summary`).
+- `aura_reduce(level, idx, summary)`: Writes or refines the reduced summary line
   for a merged branch node (`level >= 1`).
 
 ## Install & Activate

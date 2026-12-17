@@ -48,8 +48,8 @@ def test_real_hermes_dual_slot_loaders_and_isolation(tmp_path: Path, monkeypatch
     # Tool schemas match cleanly across both slots (core agent_init deduplicates identical names)
     mp_tools = [s["name"] for s in mp.get_tool_schemas()]
     ce_tools = [s["name"] for s in ce.get_tool_schemas()]
-    assert mp_tools == ["aura_zoom", "aura_recall", "aura_nap"]
-    assert ce_tools == ["aura_zoom", "aura_recall", "aura_nap"]
+    assert mp_tools == ["aura_zoom", "aura_recall", "aura_reduce"]
+    assert ce_tools == ["aura_zoom", "aura_recall", "aura_reduce"]
 
     # Initialize both against isolated home, ingest via on_turn_complete, verify cross-session continuity
     mp.initialize("session-a", hermes_home=str(home))
@@ -137,7 +137,7 @@ def test_real_hermes_dashboard_config_and_memory_manager_contracts(
     mgr.shutdown_all()
 
     # 3. Verify extract.py error classifier & synthetic notice filtering against real Hermes JSON shapes
-    from aura.extract import merge_vcc_nodes, project_turn
+    from aura.extract import merge_nodes, project_turn
     from aura.aux import _extract_response_text
 
     res = PluginLlmCompleteResult(text="Merged summary line", provider="gemini", model="gemini-4-carbon", agent_id="default")
@@ -150,7 +150,7 @@ def test_real_hermes_dashboard_config_and_memory_manager_contracts(
             {"id": 2, "role": "tool", "tool_name": "terminal", "content": '{"output": "", "exit_code": 0, "error": null}', "timestamp": 1001.0},
         ],
     )
-    assert ok_turn.vcc_index["errors"] == []
+    assert ok_turn.anchor_index["errors"] == []
 
     err_turn = project_turn(
         "sess-err",
@@ -159,7 +159,7 @@ def test_real_hermes_dashboard_config_and_memory_manager_contracts(
             {"id": 4, "role": "tool", "tool_name": "terminal", "content": '{"output": "", "exit_code": 1, "error": "boom"}', "timestamp": 1003.0},
         ],
     )
-    assert len(err_turn.vcc_index["errors"]) == 1
+    assert len(err_turn.anchor_index["errors"]) == 1
 
     synth_turn = project_turn(
         "sess-err",
@@ -167,7 +167,7 @@ def test_real_hermes_dashboard_config_and_memory_manager_contracts(
             {"id": 5, "role": "user", "content": "[IMPORTANT: Background process proc_1 completed normally]", "timestamp": 1004.0},
         ],
     )
-    merged_text, _ = merge_vcc_nodes(ok_turn.vcc_text, ok_turn.vcc_index, synth_turn.vcc_text, synth_turn.vcc_index)
+    merged_text, _ = merge_nodes(ok_turn.digest, ok_turn.anchor_index, synth_turn.digest, synth_turn.anchor_index)
     assert "[IMPORTANT:" not in merged_text
     assert "Run status check" in merged_text
 
@@ -187,7 +187,7 @@ def test_real_hermes_dashboard_config_and_memory_manager_contracts(
         ],
     )
     assert st.leaf_count == 1
-    assert "Finished grow turn" in (st.get_node(0, 0).vcc_text or "")
+    assert "Finished grow turn" in (st.get_node(0, 0).digest or "")
 
     # Detached engine (no session_id) skips background skill-review prompts
     eng = AuraContextEngine(db_path=tmp_path / "upsert.db")
@@ -205,11 +205,11 @@ def test_real_hermes_dashboard_config_and_memory_manager_contracts(
         )
     st.fold_frontier()
     assert any(lvl >= 2 for lvl, _ in st.get_frontier_parts())
-    ready_before = [(n.level, n.idx) for n in st.list_ready_naps_bottom_up(limit=16)]
+    ready_before = [(n.level, n.idx) for n in st.list_ready_reductions_bottom_up(limit=16)]
     assert ready_before and all(lvl == 1 for lvl, _ in ready_before)
     for lvl, idx in ready_before:
-        st.apply_nap(lvl, idx, f"Summary L{lvl}:{idx}", source="aux")
-    ready_after = [(n.level, n.idx) for n in st.list_ready_naps_bottom_up(limit=16)]
+        st.apply_reduction(lvl, idx, f"Summary L{lvl}:{idx}", source="aux")
+    ready_after = [(n.level, n.idx) for n in st.list_ready_reductions_bottom_up(limit=16)]
     assert any(lvl == 2 for lvl, _ in ready_after)
     st.close()
 
@@ -230,7 +230,7 @@ def test_real_hermes_dashboard_config_and_memory_manager_contracts(
     try:
         manifest = parse_manifest_file(plugin_root / "plugin.yaml", plugin_root, "user", "")
         assert manifest is not None
-        assert manifest.provides_tools == ["aura_zoom", "aura_recall", "aura_nap"]
+        assert manifest.provides_tools == ["aura_zoom", "aura_recall", "aura_reduce"]
         assert "aura.aux_summary" in manifest.config_keys
         assert warn_records == [], f"Unexpected manifest warnings: {warn_records}"
     finally:

@@ -1,16 +1,17 @@
-"""Optional background auxiliary summarization for folded Aura tree nodes.
+"""Optional background auxiliary reduction for folded Aura tree nodes.
 
-Disabled by default (``aux_summary: false``). When enabled, dispatches newly
-folded binary-tree pairs via Hermes's ``spawn_context_thread`` and ``ctx.llm``
-(task ``aura_summary``) using Voltropy LCM §2.3 Three-Level Convergence
-Escalation (normal <=512B -> stricter <=320B retry -> deterministic fallback)
-while preserving immutable ``vcc_index`` anchors and ``main > aux`` precedence.
+Disabled by default (``aux_summary: false``). When enabled, dispatches ready
+bottom-up binary-tree pairs via Hermes's ``spawn_context_thread`` and ``ctx.llm``
+(task ``aura_summary``) using Three-Level Convergence Escalation
+(normal <=512B -> stricter <=320B retry -> deterministic fallback) while
+preserving immutable ``anchor_index`` entries and ``main > aux`` precedence.
 """
 
 from __future__ import annotations
 
 import logging
 import threading
+import time
 from typing import Any, Optional, Sequence
 
 from .config import AUX_TASK_DESCRIPTION, AUX_TASK_DISPLAY_NAME, AUX_TASK_NAME, PLUGIN_NAME
@@ -19,11 +20,14 @@ from .store import AuraStore, TreeNode
 
 logger = logging.getLogger(__name__)
 
+_BASE_COOLDOWN_S = 30.0
+_MAX_COOLDOWN_S = 900.0
+
 _SYSTEM_PROMPT = (
-    "You compress two adjacent nodes of an agent's binary memory tree into ONE line. "
+    "You reduce two adjacent nodes of an agent's binary memory tree into ONE line. "
     "Prioritize: (1) user orders, decisions, corrections, and reasons; "
     "(2) lasting outcomes and what failed/why; (3) key findings and open questions. "
-    "Exact paths, SHAs, PRs, and message IDs are preserved separately in vcc_index — "
+    "Exact paths, SHAs, PRs, and message IDs are preserved separately in anchor_index — "
     "do not waste space copying raw IDs unless needed to disambiguate. "
     "Output ONLY the single summary line, no prefix, no markdown bullets."
 )
@@ -109,11 +113,12 @@ def _extract_response_text(result: Any) -> str:
 
 
 class AuxSummarizer:
-    """Bounded, non-blocking background summarizer for folded Aura tree nodes."""
+    """Bounded, non-blocking, level-triggered background reducer with per-node retry backoff."""
 
     def __init__(self, llm_facade: Any = None, *, max_concurrent: int = 2) -> None:
         self._llm = llm_facade
         self._inflight: set[tuple[str, int, int]] = set()
+        self._cooldowns: dict[tuple[str, int, int], tuple[int, float]] = {}
         self._lock = threading.Lock()
         self._sem = threading.Semaphore(max(1, int(max_concurrent)))
 
@@ -121,22 +126,35 @@ class AuxSummarizer:
     def available(self) -> bool:
         return self._llm is not None and callable(getattr(self._llm, "complete", None))
 
+    def drain(self, store: AuraStore, *, limit: int = 4) -> int:
+        """Level-triggered catch-up: schedule any bottom-up ready reductions if ``aux_summary`` is enabled."""
+        if not self.available or not store.config().aux_summary:
+            return 0
+        ready = store.list_ready_reductions_bottom_up(limit=limit)
+        if not ready:
+            return 0
+        return self.schedule(store, ready)
+
     def schedule(self, store: AuraStore, nodes: Sequence[TreeNode]) -> int:
-        """Dispatch background merges for folded nodes when ``aux_summary`` is enabled."""
+        """Dispatch background reductions for folded nodes when ``aux_summary`` is enabled."""
         cfg = store.config()
         if not cfg.aux_summary or not self.available:
             return 0
         scheduled = 0
+        now = time.monotonic()
         db_path = store.db_path
         hermes_home = store._hermes_home
         cfg_override = store._config_override
         db_key = str(db_path)
         for node in nodes:
-            if node.level < 1 or node.nap_summary is not None:
+            if node.level < 1 or node.reduced_summary is not None:
                 continue
             slot = (db_key, node.level, node.idx)
             with self._lock:
                 if slot in self._inflight:
+                    continue
+                cd = self._cooldowns.get(slot)
+                if cd is not None and now < cd[1]:
                     continue
                 self._inflight.add(slot)
             _spawn_thread(
@@ -149,7 +167,7 @@ class AuxSummarizer:
         return scheduled
 
     def summarize_node_sync(self, store: AuraStore, node: TreeNode) -> bool:
-        """Execute Three-Level Convergence Escalation (LCM §2.3) for one folded node."""
+        """Execute Three-Level Convergence Escalation for one folded node."""
         if not self.available or node.level < 1:
             return False
         cfg = store.config()
@@ -160,17 +178,17 @@ class AuxSummarizer:
 
         surrounding = store.render_frontier(
             max_bytes=cfg.aux_context_bytes,
-            include_nap_hint=False,
+            include_reduce_hint=False,
         )
         max_b = cfg.node_max_bytes
         stricter_b = max(160, min(320, int(max_b * 0.65)))
 
-        # Level 1 -> normal merge prompt; Level 2 -> stricter retry if oversized/empty
+        # Level 1 -> normal reduce prompt; Level 2 -> stricter retry if oversized/empty
         for attempt_idx, byte_cap in enumerate((max_b, stricter_b), start=1):
             user_prompt = (
                 f"Surrounding frontier context (for resolving references only):\n"
                 f"<frontier>\n{surrounding}\n</frontier>\n\n"
-                f"Merge these two adjacent nodes into ONE line of at most {byte_cap} UTF-8 bytes:\n"
+                f"Reduce these two adjacent nodes into ONE line of at most {byte_cap} UTF-8 bytes:\n"
                 f"A: {left.render_line()}\n"
                 f"B: {right.render_line()}\n"
             )
@@ -188,19 +206,18 @@ class AuxSummarizer:
                 )
             except Exception as exc:
                 logger.debug("Aura aux_summary L%d:%d failed on attempt %d: %s", node.level, node.idx, attempt_idx, exc)
-                return False  # Level 3: deterministic vcc_index fallback remains active
+                return False  # Level 3: deterministic anchor_index fallback remains active
 
             raw = _extract_response_text(res)
             line = " ".join(raw.splitlines()).strip()
             if line and len(line.encode("utf-8")) <= max_b:
-                applied = store.apply_nap(node.level, node.idx, line, source="aux")
+                applied = store.apply_reduction(node.level, node.idx, line, source="aux")
                 return bool(applied.get("ok"))
             if attempt_idx == 2 and line:
-                # Truncate gracefully after second attempt only if non-empty
-                applied = store.apply_nap(node.level, node.idx, one_line(line, max_b), source="aux")
+                applied = store.apply_reduction(node.level, node.idx, one_line(line, max_b), source="aux")
                 return bool(applied.get("ok"))
 
-        # Level 3: deterministic vcc_index rollup remains live (nap_due stays 1)
+        # Level 3: deterministic digest/anchor_index remains live (reduce_due stays 1)
         return False
 
     def _run_one(
@@ -221,13 +238,23 @@ class AuxSummarizer:
                     config=config_override,
                 )
                 succeeded = self.summarize_node_sync(worker_store, node)
+                with self._lock:
+                    if succeeded:
+                        self._cooldowns.pop(slot, None)
+                    else:
+                        fails = (self._cooldowns.get(slot) or (0, 0.0))[0] + 1
+                        delay = min(_MAX_COOLDOWN_S, _BASE_COOLDOWN_S * (4 ** (fails - 1)))
+                        self._cooldowns[slot] = (fails, time.monotonic() + delay)
                 if succeeded:
-                    # Bottom-up wave: schedule newly ready parents/siblings under the active frontier
-                    next_ready = worker_store.list_ready_naps_bottom_up(limit=4)
+                    next_ready = worker_store.list_ready_reductions_bottom_up(limit=4)
                     if next_ready:
                         self.schedule(worker_store, next_ready)
         except Exception as exc:
             logger.debug("Aura aux worker error on L%d:%d: %s", node.level, node.idx, exc)
+            with self._lock:
+                fails = (self._cooldowns.get(slot) or (0, 0.0))[0] + 1
+                delay = min(_MAX_COOLDOWN_S, _BASE_COOLDOWN_S * (4 ** (fails - 1)))
+                self._cooldowns[slot] = (fails, time.monotonic() + delay)
         finally:
             if worker_store is not None:
                 try:

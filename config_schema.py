@@ -78,8 +78,8 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             inline=True,
             group="Summarization",
             description=(
-                "When enabled, folded binary-tree pairs are summarized in the background "
-                "using Hermes's auxiliary.aura_summary task; otherwise the main model uses aura_nap."
+                "When enabled, folded binary-tree pairs are reduced in the background "
+                "using Hermes's auxiliary.aura_summary task; otherwise the main model uses aura_reduce."
             ),
         ),
         ProviderField(
@@ -134,7 +134,7 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             default="300",
             inline=False,
             group="Retrieval",
-            description="Bounded per-tool preview width in aura_zoom(0, i) V_ui view.",
+            description="Bounded per-tool preview width in aura_zoom(0, i) preview view.",
         ),
     ),
 )

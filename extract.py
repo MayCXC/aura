@@ -1,4 +1,4 @@
-"""Deterministic VCC-style projection and anchor extraction over Hermes TranscriptRows.
+"""Deterministic turn projection and anchor extraction over Hermes TranscriptRows.
 
 Uses Hermes's structured ``TranscriptRow`` fields (``role``, ``content``,
 ``tool_calls``, ``tool_name``) and public sanitizers (``agent.memory_manager.sanitize_context``,
@@ -225,7 +225,30 @@ def _dedupe_bounded(items: Iterable[str], limit: int) -> list[str]:
     return out
 
 
-def _extract_anchors(text: str, *, limit: int) -> list[str]:
+_FILLER_OPENER_RE = re.compile(
+    r"^(?:"
+    r"(?:fair|good|great|nice|solid|valid)\s+(?:call-?outs?|catches?|catch|point|points|question|check|checks)"
+    r"|(?:got\s+it|gotcha|makes\s+sense|understood|sure(?:\s+thing)?|yes|yep|yeah|right|agreed|copy\s+that|done|all\s+set|my\s+bad)"
+    r")(?:\s*[!.,:;—–-]+\s*)+",
+    re.IGNORECASE,
+)
+
+
+def _strip_filler_opener(text: str) -> str:
+    """Trim leading conversational pleasantries from a reply so L0 digests lead with signal."""
+    s = _WS_RE.sub(" ", (text or "")).strip()
+    if not s:
+        return ""
+    for _ in range(2):
+        nxt = _FILLER_OPENER_RE.sub("", s, count=1).strip()
+        if nxt and nxt != s and len(nxt) >= 16:
+            s = nxt
+        else:
+            break
+    return s
+
+
+def extract_anchors(text: str, *, limit: int = 12) -> list[str]:
     """Extract exact high-signal identifiers (PRs, branches, SHAs, error classes, paths)."""
     if not text:
         return []
@@ -248,8 +271,11 @@ def _extract_anchors(text: str, *, limit: int) -> list[str]:
     return _dedupe_bounded(found, limit)
 
 
+_extract_anchors = extract_anchors
+
+
 def _summarize_tool_call(name: str, args: Mapping[str, Any]) -> tuple[str, list[str]]:
-    """Produce a 1-line VCC V_ui summary of one tool call + structured file paths touched."""
+    """Produce a 1-line preview summary of one tool call + structured file paths touched."""
     files: list[str] = []
     for k in _PATH_ARG_KEYS:
         v = args.get(k)
@@ -283,7 +309,7 @@ def _summarize_tool_call(name: str, args: Mapping[str, Any]) -> tuple[str, list[
 
 @dataclass(frozen=True)
 class RoleSegment:
-    """One typed segment extracted from a turn for role-tagged FTS5 retrieval (VCC V_adapt)."""
+    """One typed segment extracted from a turn for role-tagged FTS5 retrieval."""
 
     msg_id: int
     role: str  # "user" | "assistant" | "tool_call" | "tool_result"
@@ -293,15 +319,15 @@ class RoleSegment:
 
 @dataclass(frozen=True)
 class TurnProjection:
-    """Deterministic projection of one logical user turn (l=0 leaf)."""
+    """Deterministic projection of one logical user turn (L0 leaf)."""
 
     session_id: str
     lo_msg_id: int
     hi_msg_id: int
     ts_start: float
     ts_end: float
-    vcc_text: str
-    vcc_index: dict[str, Any]
+    digest: str
+    anchor_index: dict[str, Any]
     segments: tuple[RoleSegment, ...] = field(default_factory=tuple)
 
 
@@ -397,19 +423,23 @@ def project_turn(
     anchors = _extract_anchors("\n".join(raw_anchor_pool), limit=anchor_budget)
 
     primary_ask = one_line(user_asks[0], 180) if user_asks else "(no user text)"
-    final_reply = one_line(assistant_texts[-1], 160) if assistant_texts else ""
+    raw_reply = _strip_filler_opener(assistant_texts[-1]) if assistant_texts else ""
+    final_reply = one_line(raw_reply, 180 if len(primary_ask) <= 24 else 160) if raw_reply else ""
 
     parts: list[str] = [f"user: {primary_ask}"]
     if final_reply:
         parts.append(f"reply: {final_reply}")
+        # When user prompt is very terse ("boop", "go", "ok"), surface key tool actions alongside reply
+        if len(primary_ask) <= 24 and dedup_actions:
+            parts.append(f"tools: {', '.join(dedup_actions[:2])}")
     elif dedup_actions:
         parts.append(f"tools: {', '.join(dedup_actions[:3])}")
     if dedup_errors:
         parts.append(f"err: {dedup_errors[0][:96]}")
 
-    vcc_text = one_line(" | ".join(parts), node_max_bytes)
+    digest = one_line(" | ".join(parts), node_max_bytes)
 
-    vcc_index: dict[str, Any] = {
+    anchor_index: dict[str, Any] = {
         "user_asks": [one_line(a, 140) for a in user_asks[:2]],
         "files": dedup_files,
         "spills": dedup_spills,
@@ -426,13 +456,13 @@ def project_turn(
         hi_msg_id=hi_id,
         ts_start=ts_start,
         ts_end=ts_end,
-        vcc_text=vcc_text,
-        vcc_index=vcc_index,
+        digest=digest,
+        anchor_index=anchor_index,
         segments=tuple(segments),
     )
 
 
-def merge_vcc_nodes(
+def merge_nodes(
     left_text: str,
     left_index: Mapping[str, Any],
     right_text: str,
@@ -441,11 +471,7 @@ def merge_vcc_nodes(
     node_max_bytes: int = 512,
     anchor_budget: int = 12,
 ) -> tuple[str, dict[str, Any]]:
-    """Deterministically merge two adjacent binary-tree nodes (newest-biased recency + exact anchors).
-
-    Guarantees LCM §2.2 (file/spill propagation) and §2.4 (programmatic anchor
-    preservation) without any LLM call.
-    """
+    """Deterministically merge two adjacent binary-tree nodes (newest-biased recency + exact anchors)."""
     # Prefer newer (right) items first when bounding, while keeping older unique anchors up to cap.
     r_files = list(right_index.get("files") or [])
     l_files = list(left_index.get("files") or [])
@@ -510,8 +536,8 @@ def merge_vcc_nodes(
     return merged_text, merged_index
 
 
-def render_v_ui_rows(rows: Sequence[Any], *, tool_preview_chars: int = 300) -> str:
-    """Render a leaf's raw TranscriptRows as VCC V_ui (user/assistant + 1-line tool pointers)."""
+def render_preview_rows(rows: Sequence[Any], *, tool_preview_chars: int = 300) -> str:
+    """Render a leaf's raw TranscriptRows as a bounded preview (user/assistant + 1-line tool pointers)."""
     lines: list[str] = []
     for idx, row in enumerate(rows):
         raw_id = _row_attr(row, "id", idx)

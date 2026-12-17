@@ -16,7 +16,7 @@ Slot isolation guard:
   ONLY ``AuraContextEngine``.
 - ``hermes plugins validate`` probes with ``RecordingContext`` (which exposes
   ``register_memory_provider``); registering ``AuraMemoryProvider`` reports Aura's
-  3 declared tools (``aura_zoom``, ``aura_recall``, ``aura_nap``) cleanly.
+  3 declared tools (``aura_zoom``, ``aura_recall``, ``aura_reduce``) cleanly.
 """
 
 from __future__ import annotations

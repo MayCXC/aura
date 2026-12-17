@@ -4,7 +4,7 @@ Owns the active-session half of Aura:
 - Reads Hermes's standard ``compression.*`` block for *when* compaction fires
   (zero duplicate threshold knobs).
 - ``bind_session_state(session_db, session_id, persistence=None)``: holds Hermes's
-  public ``persistence`` handle for live turn reads and ``aura_zoom`` V_ui/V_full.
+  public ``persistence`` handle for live turn reads and ``aura_zoom`` preview/full.
 - ``on_turn_complete(messages, usage, **kwargs)``: incrementally ingests newly
   committed turns from ``persistence.messages`` into ``aura.db`` using the exact
   same ``ingest_turn()`` function as historical replay.
@@ -23,7 +23,7 @@ from agent.context_engine import ContextEngine
 
 from .aux import AuxSummarizer
 from .config import AuraConfig, PLUGIN_NAME, resolve_config
-from .extract import clean_text, one_line
+from .extract import _is_tool_error, clean_text, extract_anchors, one_line
 from .provider import _split_turns_from_openai_messages
 from .store import AuraStore
 from .tools import dispatch_tool_call, get_tool_schemas as _aura_tool_schemas
@@ -63,7 +63,7 @@ def _strip_leading_orphan_tools(tail: list[dict[str, Any]]) -> list[dict[str, An
 
 
 def _collect_working_state(compacted_messages: list[dict[str, Any]]) -> str:
-    """Summarize immediate working-state signals (recent errors/files) across compacted ``[S..C)``."""
+    """Summarize immediate working-state signals (recent errors) across compacted ``[S..C)``."""
     recent_errors: list[str] = []
     for msg in reversed(compacted_messages):
         if str(msg.get("role") or "").strip().lower() != "tool":
@@ -71,8 +71,7 @@ def _collect_working_state(compacted_messages: list[dict[str, Any]]) -> str:
         text = clean_text(msg.get("content", ""))
         if not text:
             continue
-        low = text[:400].lower()
-        if "exit_code\": 1" in low or "exit 1" in low or "error" in low[:80] or "traceback" in low:
+        if _is_tool_error(text):
             tname = str(msg.get("name") or msg.get("tool_name") or "tool")
             recent_errors.append(f"- {tname}: {one_line(text, 140)}")
             if len(recent_errors) >= 3:
@@ -202,9 +201,8 @@ class AuraContextEngine(ContextEngine):
             store = self._get_store()
             if self._persistence is not None and (session_id or self._session_id):
                 store.catch_up_session(self._persistence, session_id or self._session_id)
-            folded = store.fold_frontier(context_length=self.context_length)
-            if folded:
-                self._aux.schedule(store, store.list_ready_naps_bottom_up(limit=4))
+            store.fold_frontier(context_length=self.context_length)
+            self._aux.drain(store, limit=4)
         except Exception as exc:
             logger.debug("Aura on_session_end flush skipped: %s", exc)
         if self._store is not None:
@@ -300,9 +298,9 @@ class AuraContextEngine(ContextEngine):
                     if created is not None:
                         ingested = 1
             if ingested > 0:
-                folded = store.fold_frontier(context_length=self.context_length)
-                if folded:
-                    self._aux.schedule(store, store.list_ready_naps_bottom_up(limit=4))
+                store.fold_frontier(context_length=self.context_length)
+            # Level-triggered drain: retries failed reductions or backlog even on non-folding turns
+            self._aux.drain(store, limit=4)
         except Exception as exc:
             logger.debug("Aura on_turn_complete ingest failed: %s", exc)
 
@@ -350,42 +348,96 @@ class AuraContextEngine(ContextEngine):
             for turn_rows in _split_turns_from_openai_messages(to_compact):
                 store.ingest_turn(self._session_id or "memory", turn_rows)
 
-        folded = store.fold_frontier(context_length=self.context_length)
-        if folded:
-            self._aux.schedule(store, store.list_ready_naps_bottom_up(limit=4))
+        store.fold_frontier(context_length=self.context_length)
+        self._aux.drain(store, limit=4)
 
-        # Disjoint span selection: [S..C) when MemoryProvider already snapshotted [0..S), else [0..C)
+        # Disjoint span [S..C): compute exact hi_leaf from compacted boundary rather than subtracting tail length
         session_start = store.get_session_start_leaf(self._session_id) if self._session_id else None
         lo_leaf = session_start if session_start is not None else 0
-        # Exclude turns still sitting verbatim in `tail` from the compacted frontier summary
-        tail_turn_count = sum(1 for m in tail if str(m.get("role") or "").strip().lower() == "user")
-        hi_leaf = (store.leaf_count - 1 - tail_turn_count) if store.leaf_count > 0 else -1
+
+        hi_leaf: Optional[int] = None
+        if self._session_id:
+            tail_ids = [
+                int(m["id"])
+                for m in tail
+                if isinstance(m.get("id"), int) and int(m["id"]) > 0
+            ]
+            if tail_ids:
+                hi_leaf = store.highest_leaf_before_msg_id(self._session_id, min(tail_ids))
+            if hi_leaf is None:
+                # Match the first genuine user turn in `tail` against ingested leaves of this session
+                for m in tail:
+                    if str(m.get("role") or "").strip().lower() == "user":
+                        u_txt = str(m.get("content") or "")
+                        if u_txt.lstrip().startswith("[CONTEXT COMPACTION"):
+                            continue
+                        tail_first_leaf = store.find_session_leaf_by_user_text(
+                            self._session_id,
+                            u_txt,
+                            min_leaf=lo_leaf,
+                        )
+                        if tail_first_leaf is not None:
+                            hi_leaf = tail_first_leaf - 1
+                        break
+            if hi_leaf is None:
+                hi_leaf = store.highest_leaf_for_session(self._session_id)
+
+        if hi_leaf is None:
+            hi_leaf = store.leaf_count - 1 if store.leaf_count > 0 else -1
 
         cfg = store.config()
         frontier_budget = cfg.effective_frontier_high(self.context_length)
+        has_in_session_span = hi_leaf >= lo_leaf and store.leaf_count > 0
         frontier_text = (
             store.render_frontier(
                 lo_leaf=lo_leaf,
                 hi_leaf=hi_leaf,
                 max_bytes=frontier_budget,
                 context_length=self.context_length,
-                include_nap_hint=True,
+                include_reduce_hint=True,
             )
-            if hi_leaf >= lo_leaf and store.leaf_count > 0
+            if has_in_session_span
             else ""
         )
 
+        # Zero-cache-cost compaction-boundary foveation: surface 1-2 deep prior nodes matching focus_topic / tail anchors
+        foveate_query = (focus_topic or "").strip()
+        if not foveate_query and tail:
+            tail_blob = "\n".join(clean_text(m.get("content", ""))[:600] for m in tail[-4:])
+            tail_anchors = extract_anchors(tail_blob, limit=4)
+            if tail_anchors:
+                foveate_query = " ".join(tail_anchors)
+        prior_focus_nodes = (
+            store.find_focus_nodes(foveate_query, before_leaf=lo_leaf, limit=2)
+            if foveate_query and lo_leaf > 0
+            else []
+        )
+
         # Build compact deterministic handoff block
+        if has_in_session_span:
+            span_note = (
+                f"Compacted {len(to_compact)} message(s) into Aura binary tree "
+                f"(leaves {lo_leaf}..{hi_leaf} of {store.leaf_count} total). "
+                "Use aura_zoom(level, idx, depth?) or aura_recall(query) to inspect any node."
+            )
+        else:
+            span_note = (
+                f"Compacted {len(to_compact)} message(s); all compacted turns are already covered "
+                f"in the Aura Memory Tree system prompt (total leaves: {store.leaf_count}). "
+                "Use aura_zoom(level, idx, depth?) or aura_recall(query) to inspect any node."
+            )
+
         sections: list[str] = [
             "[CONTEXT COMPACTION — AURA MEMORY FRONTIER]",
-            f"Compacted {len(to_compact)} message(s) into Aura binary tree "
-            f"(leaves {lo_leaf}..{max(lo_leaf, hi_leaf)} of {store.leaf_count} total). "
-            "Use aura_zoom(level, idx) or aura_recall(query) to inspect any node verbatim.",
+            span_note,
         ]
         if focus_topic and focus_topic.strip():
             sections.append(f"Focus topic: {focus_topic.strip()}")
         if frontier_text:
             sections.append(f"## In-Session Aura Tree Frontier\n{frontier_text}")
+        if prior_focus_nodes:
+            focus_lines = "\n".join(n.render_line() for n in prior_focus_nodes)
+            sections.append(f"## Relevant Prior Context\n{focus_lines}")
         working_state = _collect_working_state(to_compact)
         if working_state:
             sections.append(f"## Working State\n{working_state}")

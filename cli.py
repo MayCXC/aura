@@ -47,7 +47,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
             print(f"Aura DB:       {data['db_path']}")
             print(f"Leaves/Nodes:  {data['leaves']} leaves, {data['nodes']} nodes, {data['segments']} role segments")
             print(f"Frontier:      {data['frontier_nodes']} nodes ({data['frontier_bytes']} bytes)")
-            print(f"Naps:          {data['napped_nodes']} napped, {data['nap_due_nodes']} due")
+            print(f"Reduced:       {data['reduced_nodes']} reduced, {data['reduce_due_nodes']} due")
             print(f"Porter FTS5:   {data['fts_porter']} | aux_summary: {data['config']['aux_summary']}")
         return 0
     finally:
@@ -96,10 +96,15 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             if len(parts) != 2:
                 print(f"Invalid --node {node_spec!r}; expected L:I (e.g. 0:12 or 2:0)", file=sys.stderr)
                 return 2
-            res = store.zoom(int(parts[0]), int(parts[1]), persistence=reader)
+            res = store.zoom(
+                int(parts[0]),
+                int(parts[1]),
+                depth=int(getattr(args, "depth", 1) or 1),
+                persistence=reader,
+            )
             print(json.dumps(res, indent=2, ensure_ascii=False))
             return 0 if res.get("ok") else 1
-        frontier = store.render_frontier(include_nap_hint=True)
+        frontier = store.render_frontier(include_reduce_hint=True)
         print(frontier or "(empty Aura tree — run `hermes aura replay` to index state.db)")
         return 0
     finally:
@@ -152,13 +157,14 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
 
     p_inspect = sub.add_parser("inspect", help="Print the active frontier or zoom a node (L:I).")
     p_inspect.add_argument("--node", metavar="L:I", default=None, help="Zoom node L:I (e.g. 2:0 or 0:15).")
+    p_inspect.add_argument("--depth", type=int, default=1, help="Levels to expand on level > 0 (1..3).")
     p_inspect.set_defaults(func=_cmd_inspect)
 
-    p_recall = sub.add_parser("recall", help="Query Aura's Porter-FTS5 or regex memory index.")
-    p_recall.add_argument("query", help="Search query or regex.")
-    p_recall.add_argument("--mode", choices=("fts", "regex"), default="fts")
+    p_recall = sub.add_parser("recall", help="Query Aura's Porter-FTS5, regex, or exact anchor_index.")
+    p_recall.add_argument("query", help="Search query, regex, or anchor.")
+    p_recall.add_argument("--mode", choices=("fts", "regex", "anchor"), default="fts")
     p_recall.add_argument("--node", metavar="L:I", default=None, help="Restrict search to subtree L:I.")
-    p_recall.add_argument("--role", choices=("user", "assistant", "tool_call", "tool_result"), default=None)
+    p_recall.add_argument("--role", choices=("user", "assistant", "tool_call", "tool_result", "summary"), default=None)
     p_recall.add_argument("--limit", type=int, default=10)
     p_recall.set_defaults(func=_cmd_recall)
 

@@ -8,7 +8,7 @@ Owns the static cross-session half of Aura:
 - ``read_memory_notes()``: read-only digest for Hermes's ``memory-wiki`` bridge.
 - ``read_config_fields()`` / ``write_config_fields()`` / ``get_status_config()``:
   native Hermes CLI & Dashboard settings integration (``STORAGE_PROVIDER``).
-- Exposes ``aura_zoom``, ``aura_recall``, ``aura_nap``.
+- Exposes ``aura_zoom``, ``aura_recall``, ``aura_reduce``.
 """
 
 from __future__ import annotations
@@ -31,9 +31,9 @@ _NON_PRIMARY_CONTEXTS = frozenset({"cron", "subagent", "flush"})
 _FRONTIER_HEADER = (
     "## Aura Memory Tree (cross-session history before this session)\n"
     "Lines are oldest-first binary-tree nodes `L<level>:<idx> (<lo>+<span_turns> <date>) | <summary> [anchors]`.\n"
-    "The latest mention wins. Call `aura_zoom(level, idx)` to drill down (level=0 returns V_ui with [#msg_id] pointers; "
-    "pass msg_id for verbatim V_full), `aura_recall(query)` for role-tagged Porter-FTS5/regex lookup, "
-    "and `aura_nap(level, idx, summary)` to add/refine semantic summaries on folded branch nodes."
+    "The latest mention wins. Call `aura_zoom(level, idx, depth?)` to drill down (level=0 returns a bounded preview "
+    "with [#msg_id] pointers; pass msg_id or full=true for raw messages), `aura_recall(query)` for role-tagged "
+    "Porter-FTS5/regex/anchor lookup, and `aura_reduce(level, idx, summary)` to add/refine reduced summaries on branch nodes."
 )
 
 
@@ -129,23 +129,27 @@ class AuraMemoryProvider(MemoryProvider):
                 except Exception as exc:
                     logger.debug("Aura initial state.db replay skipped: %s", exc)
 
-        # Snapshot [0..S) frontier ONCE for byte-stable system_prompt_block()
-        self._session_start_leaf = store.leaf_count
+        # Snapshot [0..S) frontier ONCE for byte-stable system_prompt_block().
+        # Preserve original session_start_leaf on gateway restart/resume of the same session_id.
+        existing_start = (
+            store.get_session_start_leaf(self._session_id)
+            if self._session_id and self._agent_context not in _NON_PRIMARY_CONTEXTS
+            else None
+        )
+        self._session_start_leaf = existing_start if existing_start is not None else store.leaf_count
         if self._session_id and self._agent_context not in _NON_PRIMARY_CONTEXTS:
-            store.set_session_start_leaf(self._session_id, self._session_start_leaf)
+            store.set_session_start_leaf(self._session_id, self._session_start_leaf, overwrite=False)
 
         frontier = store.render_frontier(
             lo_leaf=0,
             hi_leaf=(self._session_start_leaf - 1) if self._session_start_leaf > 0 else -1,
-            include_nap_hint=True,
+            include_reduce_hint=True,
         )
         self._system_block_snapshot = f"{_FRONTIER_HEADER}\n\n{frontier}" if frontier else ""
 
-        # Non-blocking catch-up for folded frontier nodes when aux_summary is enabled (never mutates active snapshot)
+        # Level-triggered background catch-up when aux_summary is enabled (never mutates active snapshot)
         if self._agent_context not in _NON_PRIMARY_CONTEXTS:
-            pending = store.list_frontier_nap_due(limit=8)
-            if pending:
-                self._aux.schedule(store, pending)
+            self._aux.drain(store, limit=8)
 
     def sync_turn(
         self,
@@ -155,14 +159,12 @@ class AuraMemoryProvider(MemoryProvider):
         session_id: str = "",
         **kwargs: Any,
     ) -> None:
-        """Schedule background aux_summary catch-up for any newly folded frontier nodes (non-blocking)."""
+        """Level-triggered background aux_summary catch-up for any ready folded nodes (non-blocking)."""
         if self._agent_context in _NON_PRIMARY_CONTEXTS:
             return
         try:
             store = self._open_store()
-            pending = store.list_frontier_nap_due(limit=4)
-            if pending:
-                self._aux.schedule(store, pending)
+            self._aux.drain(store, limit=4)
         except Exception as exc:
             logger.debug("Aura sync_turn aux schedule skipped: %s", exc)
 
@@ -205,9 +207,8 @@ class AuraMemoryProvider(MemoryProvider):
                         created = store.ingest_turn(self._session_id or "memory", turn_rows)
                         if created is not None:
                             ingested += 1
-            folded = store.fold_frontier()
-            if folded:
-                self._aux.schedule(store, store.list_ready_naps_bottom_up(limit=4))
+            store.fold_frontier()
+            self._aux.drain(store, limit=4)
             total = store.leaf_count
             return (
                 f"aura_checkpoint: leaves=0..{max(0, total - 1)} "
@@ -284,7 +285,8 @@ class AuraMemoryProvider(MemoryProvider):
                 "frontier_bytes": st["frontier_bytes"],
                 "fts_porter": st["fts_porter"],
                 "aux_summary": cfg.aux_summary,
-                "nap_due_nodes": st["nap_due_nodes"],
+                "reduced_nodes": st["reduced_nodes"],
+                "reduce_due_nodes": st["reduce_due_nodes"],
             }
         except Exception as exc:
             return {"provider": PLUGIN_NAME, "error": str(exc)}

@@ -199,9 +199,9 @@ def test_binary_tree_folding_and_file_anchor_propagation(tmp_path: Path) -> None
         assert high_nodes
         top = high_nodes[0]
         assert top is not None
-        assert top.vcc_index["files"]
-        assert top.vcc_index["spills"]
-        assert top.vcc_index["anchors"]
+        assert top.anchor_index["files"]
+        assert top.anchor_index["spills"]
+        assert top.anchor_index["anchors"]
     finally:
         store.close()
 
@@ -262,7 +262,7 @@ def test_porter_fts_role_filter_subtree_scope_and_zoom(tmp_path: Path) -> None:
         scoped_leaves = {h["leaf_idx"] for h in scoped["hits"] if h["kind"] == "segment"}
         assert scoped_leaves == {0}
 
-        # Role filter (VCC V_adapt): "pytest" only appears in tool_call, not user
+        # Role filter: "pytest" only appears in tool_call, not user
         tc_hits = store.recall("pytest", mode="fts", role="tool_call")
         user_hits = store.recall("pytest", mode="fts", role="user")
         assert tc_hits["count"] >= 1 and tc_hits["hits"][0]["role"] == "tool_call"
@@ -280,22 +280,27 @@ def test_porter_fts_role_filter_subtree_scope_and_zoom(tmp_path: Path) -> None:
         assert z_branch["ok"] is True and z_branch["mode"] == "children"
         assert [(c["level"], c["idx"]) for c in z_branch["children"]] == [(0, 0), (0, 1)]
 
-        # L0:0 default -> V_ui bounded (does NOT dump 5000-char stdout)
+        # L2:0 with depth=2 -> all 4 L0 leaves in one call
+        z_deep = store.zoom(2, 0, depth=2, persistence=pers)
+        assert z_deep["ok"] is True and z_deep["mode"] == "descendants" and z_deep["depth"] == 2
+        assert [(c["level"], c["idx"]) for c in z_deep["children"]] == [(0, 0), (0, 1), (0, 2), (0, 3)]
+
+        # L0:0 default -> bounded preview (does NOT dump 5000-char stdout)
         z_ui = store.zoom(0, 0, persistence=pers)
-        assert z_ui["ok"] is True and z_ui["mode"] == "v_ui"
+        assert z_ui["ok"] is True and z_ui["mode"] == "preview"
         assert "SECRET_NEEDLE_LINE_999" not in z_ui["trajectory"]
         assert "[#3 tool_result:terminal]" in z_ui["trajectory"]
 
-        # L0:0 with msg_id=3 -> V_full exact verbatim raw message
+        # L0:0 with msg_id=3 -> full raw message
         z_full = store.zoom(0, 0, persistence=pers, msg_id=3)
-        assert z_full["ok"] is True and z_full["mode"] == "v_full"
+        assert z_full["ok"] is True and z_full["mode"] == "full"
         assert "SECRET_NEEDLE_LINE_999" in z_full["content"]
     finally:
         store.close()
 
 
 # ---------------------------------------------------------------------------
-# 3. Nap precedence (main > aux > det) & Three-Level Convergence Escalation
+# 3. Reduction precedence (main > aux > det) & Three-Level Convergence Escalation
 # ---------------------------------------------------------------------------
 
 
@@ -310,13 +315,13 @@ class _FakeLlm:
         return {"text": text}
 
 
-def test_nap_precedence_and_three_level_escalation(tmp_path: Path) -> None:
+def test_reduction_precedence_and_three_level_escalation(tmp_path: Path) -> None:
     store = AuraStore(db_path=tmp_path / "aura.db", config=AuraConfig(node_max_bytes=200, aux_summary=True))
     try:
         for i in range(2):
             store.ingest_turn("s1", [FakeRow(id=i + 1, session_id="s1", role="user", content=f"Task {i} on src/app.py")])
-        parent = store.ensure_parent_node(1, 0, mark_nap_due=True)
-        assert parent is not None and parent.nap_due is True
+        parent = store.ensure_parent_node(1, 0, mark_due=True)
+        assert parent is not None and parent.reduce_due is True
 
         # Level 1 oversized (>200B) -> Level 2 stricter retry succeeds
         llm = _FakeLlm(["X" * 260, "Completed Tasks 0 and 1 cleanly."])
@@ -325,19 +330,19 @@ def test_nap_precedence_and_three_level_escalation(tmp_path: Path) -> None:
         assert len(llm.calls) == 2
         updated = store.get_node(1, 0)
         assert updated is not None
-        assert updated.nap_source == "aux"
-        assert updated.nap_summary == "Completed Tasks 0 and 1 cleanly."
-        assert updated.vcc_index["anchors"]  # immutable deterministic index preserved!
+        assert updated.reduced_source == "aux"
+        assert updated.reduced_summary == "Completed Tasks 0 and 1 cleanly."
+        assert updated.anchor_index["anchors"]  # immutable deterministic index preserved!
 
-        # Main-model aura_nap overrides aux
-        r_main = store.apply_nap(1, 0, "Main model curated summary for Tasks 0-1.", source="main")
+        # Main-model aura_reduce overrides aux
+        r_main = store.apply_reduction(1, 0, "Main model curated summary for Tasks 0-1.", source="main")
         assert r_main["ok"] is True
-        assert store.get_node(1, 0).nap_source == "main"  # type: ignore[union-attr]
+        assert store.get_node(1, 0).reduced_source == "main"  # type: ignore[union-attr]
 
         # Aux NEVER overwrites main
-        r_aux_blocked = store.apply_nap(1, 0, "Stale aux text", source="aux")
+        r_aux_blocked = store.apply_reduction(1, 0, "Stale aux text", source="aux")
         assert r_aux_blocked["ok"] is False and r_aux_blocked.get("skipped") is True
-        assert store.get_node(1, 0).nap_summary == "Main model curated summary for Tasks 0-1."  # type: ignore[union-attr]
+        assert store.get_node(1, 0).reduced_summary == "Main model curated summary for Tasks 0-1."  # type: ignore[union-attr]
     finally:
         store.close()
 
@@ -487,3 +492,199 @@ def test_dual_slot_registration_and_config_schema_by_path(tmp_path: Path) -> Non
     home = tmp_path / "cli_home"
     home.mkdir()
     assert cli_main(["--hermes-home", str(home), "--json", "status"]) == 0
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression tests for v2 migration, hybrid recall, compaction boundary & backoff
+# ---------------------------------------------------------------------------
+
+
+def test_v1_to_v2_migration_preserves_summaries_and_fts(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "legacy_v1.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE session_cursors (
+            session_id TEXT PRIMARY KEY, last_row_id INTEGER NOT NULL DEFAULT 0,
+            last_timestamp REAL NOT NULL DEFAULT 0.0, updated_at REAL NOT NULL DEFAULT 0.0
+        );
+        CREATE TABLE nodes (
+            level INTEGER NOT NULL, idx INTEGER NOT NULL, lo_leaf INTEGER NOT NULL, hi_leaf INTEGER NOT NULL,
+            session_id TEXT NOT NULL, lo_msg_id INTEGER NOT NULL, hi_msg_id INTEGER NOT NULL,
+            ts_start REAL NOT NULL DEFAULT 0.0, ts_end REAL NOT NULL DEFAULT 0.0,
+            vcc_text TEXT NOT NULL, vcc_index_json TEXT NOT NULL,
+            nap_summary TEXT, nap_source TEXT, nap_due INTEGER NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL DEFAULT 0.0, PRIMARY KEY (level, idx)
+        );
+        CREATE INDEX idx_nodes_nap_due ON nodes (nap_due, level, idx);
+        CREATE TABLE segments (
+            seg_id INTEGER PRIMARY KEY AUTOINCREMENT, leaf_idx INTEGER NOT NULL, session_id TEXT NOT NULL,
+            msg_id INTEGER NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, timestamp REAL NOT NULL DEFAULT 0.0
+        );
+        CREATE VIRTUAL TABLE nodes_fts USING fts5(node_key UNINDEXED, vcc_text, nap_summary, anchors_text, tokenize='porter unicode61');
+        INSERT INTO meta(key, value) VALUES ('schema_version', '1'), ('leaf_count', '2'), ('frontier_parts', '[[1, 0]]');
+        INSERT INTO nodes VALUES (1, 0, 0, 1, 's1', 1, 4, 1700000000, 1700000100, 'det text', '{"anchors":["#999"]}', 'Migrated quantum crystal summary', 'aux', 0, 1700000100);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = AuraStore(db_path=db_path)
+    try:
+        node = store.get_node(1, 0)
+        assert node is not None
+        assert node.reduced_summary == "Migrated quantum crystal summary"
+        assert node.reduced_source == "aux"
+        assert node.anchor_index["anchors"] == ["#999"]
+        assert store.stats()["schema_version"] == 2
+        res = store.recall("quantum crystal", role="summary")
+        assert res["ok"] is True and res["count"] == 1
+        assert res["hits"][0]["node"] == "L1:0"
+    finally:
+        store.close()
+
+
+def test_recall_hybrid_diversity_summary_role_and_exact_anchor(tmp_path: Path) -> None:
+    store = AuraStore(db_path=tmp_path / "aura.db")
+    try:
+        # Turn 0: noisy turn with 6 matching tool segments for "nebula" + PR #777
+        noisy_rows = [FakeRow(id=1, session_id="s1", role="user", content="Debug nebula failure on PR #777 in src/nebula.py")]
+        for k in range(6):
+            noisy_rows.append(
+                FakeRow(id=2 + k, session_id="s1", role="tool", content=f"nebula check step {k}", tool_name="terminal")
+            )
+        store.ingest_turn("s1", noisy_rows)
+        # Turn 1: another turn mentioning nebula + filler opener stripping on terse ask
+        store.ingest_turn(
+            "s1",
+            [
+                FakeRow(id=20, session_id="s1", role="user", content="boop"),
+                FakeRow(
+                    id=21,
+                    session_id="s1",
+                    role="assistant",
+                    content="Fair call-outs — Resolved nebula timeout in src/nebula.py cleanly.",
+                    tool_calls=[{"function": {"name": "patch", "arguments": json.dumps({"path": "src/nebula.py"})}}],
+                ),
+            ],
+        )
+        # Verify L0 filler stripping + terse-prompt tool action surfacing
+        l1_leaf = store.get_node(0, 1)
+        assert l1_leaf is not None
+        assert "Fair call-outs" not in l1_leaf.digest
+        assert "Resolved nebula timeout" in l1_leaf.digest
+        assert "tools: patch src/nebula.py" in l1_leaf.digest
+
+        # Reduce branch L1:0 with a chapter summary mentioning nebula
+        store.ensure_parent_node(1, 0, mark_due=True)
+        store.apply_reduction(1, 0, "Fixed nebula outage and PR #777 across two turns.", source="main")
+
+        # Hybrid FTS: per-leaf diversity caps turn 0 to <=2 segment hits AND reserves chapter summary slot
+        res = store.recall("nebula", limit=6)
+        assert res["ok"] is True
+        seg_from_0 = [h for h in res["hits"] if h["kind"] == "segment" and h["leaf_idx"] == 0]
+        assert len(seg_from_0) <= 2
+        assert any(h["kind"] == "node" and h["node"] == "L1:0" for h in res["hits"])
+
+        # Dedicated role="summary" hits only chapter nodes
+        sum_only = store.recall("outage", role="summary")
+        assert sum_only["ok"] is True and sum_only["count"] == 1
+        assert sum_only["hits"][0]["kind"] == "node"
+
+        # Exact anchor mode matches #777 and src/nebula.py verbatim
+        anc = store.recall("#777", mode="anchor")
+        assert anc["ok"] is True and anc["count"] == 1
+        assert "#777" in anc["hits"][0]["matched_anchors"]
+    finally:
+        store.close()
+
+
+def test_level_triggered_drain_backoff_and_compaction_foveation(tmp_path: Path) -> None:
+    import time
+
+    home = tmp_path / "hermes_home"
+    home.mkdir()
+
+    # Seed historical turns 0..3 with a reduced branch L1:0 about "hyperbolic"
+    seed = AuraStore(hermes_home=home)
+    for i in range(4):
+        seed.ingest_turn("sess-old", [FakeRow(id=i + 1, session_id="sess-old", role="user", content=f"Old hyperbolic geometry turn {i}")])
+    seed.ensure_parent_node(1, 0, mark_due=True)
+    seed.apply_reduction(1, 0, "Derived hyperbolic secant scroll law for portfolio.", source="main")
+    seed.close()
+
+    # Initialize session-3, then simulate gateway restart resuming same session-3
+    p1 = AuraMemoryProvider()
+    p1.initialize("sess-3", hermes_home=str(home))
+    assert p1._session_start_leaf == 4
+
+    # Ingest 2 turns in session-3, then resume session-3 -> session_start_leaf MUST stay 4 (not clobbered to 6!)
+    s = AuraStore(hermes_home=home)
+    s.ingest_turn("sess-3", [FakeRow(id=10, session_id="sess-3", role="user", content="Sess3 turn A")])
+    s.ingest_turn("sess-3", [FakeRow(id=11, session_id="sess-3", role="user", content="Sess3 turn B")])
+    s.close()
+
+    p2 = AuraMemoryProvider()
+    p2.initialize("sess-3", hermes_home=str(home))
+    assert p2._session_start_leaf == 4
+
+    # Compress with uningested tail turns + focus_topic="hyperbolic":
+    # [S..C) MUST include leaves 4..5 (never empty!) AND surface L1:0 under Relevant Prior Context
+    engine = AuraContextEngine(context_length=200_000, hermes_home=home)
+    engine.on_session_start("sess-3", hermes_home=str(home), context_length=200_000)
+    msgs = [
+        {"role": "system", "content": "You are Hera."},
+        {"role": "user", "content": "Sess3 turn A"},
+        {"role": "assistant", "content": "Done A."},
+        {"role": "user", "content": "Sess3 turn B"},
+        {"role": "assistant", "content": "Done B."},
+        {"role": "user", "content": "Tail turn 1 not yet in db"},
+        {"role": "assistant", "content": "Tail reply 1"},
+        {"role": "user", "content": "Tail turn 2 not yet in db"},
+        {"role": "assistant", "content": "Tail reply 2"},
+        {"role": "user", "content": "Tail turn 3 not yet in db"},
+        {"role": "assistant", "content": "Tail reply 3"},
+    ]
+    compacted = engine.compress(msgs, focus_topic="hyperbolic")
+    summary_text = compacted[1]["content"]
+    assert "In-Session Aura Tree Frontier" in summary_text
+    assert "Sess3 turn A" in summary_text
+    assert "Relevant Prior Context" in summary_text
+    assert "Derived hyperbolic secant scroll law" in summary_text
+
+    # Verify AuxSummarizer backoff cooldown prevents immediate re-dispatch after failure
+    class _FailingLlm:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(self, **kwargs: Any) -> dict[str, str]:
+            self.calls += 1
+            raise RuntimeError("429 rate limited")
+
+    st_back = AuraStore(db_path=tmp_path / "backoff.db", config=AuraConfig(aux_summary=True, frontier_high_bytes=2_500))
+    try:
+        for i in range(20):
+            st_back.ingest_turn(
+                "s",
+                [FakeRow(id=i + 1, session_id="s", role="user", content=f"Backoff turn {i} " + ("alpha beta gamma delta " * 8))],
+            )
+        st_back.fold_frontier()
+        assert any(lvl >= 1 for lvl, _ in st_back.get_frontier_parts())
+        fl = _FailingLlm()
+        aux = AuxSummarizer(llm_facade=fl)
+        assert aux.drain(st_back, limit=1) == 1
+        # Wait briefly for daemon worker to record failure + cooldown
+        deadline = time.time() + 3.0
+        while time.time() < deadline and not aux._cooldowns:
+            time.sleep(0.02)
+        assert aux._cooldowns, "Expected failed aux worker to record backoff cooldown"
+        assert aux.drain(st_back, limit=1) == 0  # Cooldown active: no spam!
+    finally:
+        st_back.close()
+
+    p1.shutdown()
+    p2.shutdown()
+    engine.on_session_end("sess-3")
