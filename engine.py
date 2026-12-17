@@ -30,29 +30,6 @@ from .aura_tools import dispatch_tool_call, get_tool_schemas as _aura_tool_schem
 logger = logging.getLogger(__name__)
 
 
-def _resolve_model_threshold(
-    model: str, model_thresholds: dict[str, float], base: float, provider: str = ""
-) -> float:
-    """Resolve per-model compaction threshold (longest case-insensitive substring match, provider-scoped aware)."""
-    m = (model or "").strip().lower()
-    prov = (provider or "").strip().lower()
-    best_len = -1
-    best_val = base
-    for raw_key, val in (model_thresholds or {}).items():
-        key = raw_key.strip().lower()
-        if not key:
-            continue
-        if ":" in key:
-            p_scope, pat = key.split(":", 1)
-            if prov and p_scope.strip() != prov:
-                continue
-            key = pat.strip()
-        if key and key in m and len(key) > best_len:
-            best_len = len(key)
-            best_val = float(val)
-    return best_val
-
-
 def _is_compaction_scaffolding(msg: Any) -> bool:
     """True for Aura/Hermes compaction handoffs and model_only alternation bridges."""
     if not isinstance(msg, dict):
@@ -252,14 +229,14 @@ class AuraContextEngine(ContextEngine):
 
     def _recompute_threshold(self, model: str, provider: str = "") -> None:
         eff_provider = provider or self._provider
-        effective_pct = _resolve_model_threshold(
-            model, self.model_thresholds, self._config_threshold_percent, eff_provider
-        )
-        self.threshold_percent = effective_pct
-        computed = max(1, int(self.context_length * effective_pct))
+        try:
+            super().update_model(model, self.context_length, "", "", eff_provider, "")
+        except Exception:
+            self.threshold_percent = self._config_threshold_percent
+            self.threshold_tokens = int(self.context_length * self._config_threshold_percent)
+        self.threshold_tokens = max(1, int(self.threshold_tokens))
         if self._threshold_tokens_cap is not None and self._threshold_tokens_cap > 0:
-            computed = min(computed, self._threshold_tokens_cap)
-        self.threshold_tokens = computed
+            self.threshold_tokens = min(self.threshold_tokens, self._threshold_tokens_cap)
 
     def clone_for_agent(self) -> "AuraContextEngine":
         """Return a fresh per-agent instance sharing durable SQLite storage without deep-copying locks."""
@@ -309,7 +286,7 @@ class AuraContextEngine(ContextEngine):
         parent_sid = str(kwargs.get("parent_session_id") or kwargs.get("old_session_id") or "")
         if not is_non_primary_turn(self._agent_context) and self._session_id and parent_sid and parent_sid != self._session_id:
             try:
-                self._get_store().inherit_session_state(parent_sid, self._session_id)
+                self._get_store().inherit_session_start_leaf(parent_sid, self._session_id)
             except Exception:
                 pass
         self._recompute_threshold(self._model)
@@ -321,7 +298,7 @@ class AuraContextEngine(ContextEngine):
         self.compression_count = 0
         if self._session_id and not is_non_primary_turn(self._agent_context):
             try:
-                self._get_store().clear_session_state(self._session_id)
+                self._get_store().clear_session_start_leaf(self._session_id)
             except Exception as exc:
                 logger.debug("Aura on_session_reset state clear skipped: %s", exc)
 

@@ -630,10 +630,17 @@ def test_level_triggered_drain_backoff_and_compaction_foveation(tmp_path: Path) 
     s.apply_reduction(1, 0, "Updated summary after session-3 started.", source="main")
     s.close()
 
+    # Even after new session turns (4..5) land and an older node in [0..S) is reduced:
+    # - resumed session keeps exact structural boundary S=4 (never leaking Sess3 turns 4..5 into [0..S))
+    # - when Hermes intentionally rebuilds the prompt (compaction / /refresh-prompts), system_prompt_block()
+    #   is byte-identical if [0..S) is unchanged and picks up fresh reductions in [0..S) if improved (#95681).
     p2 = AuraMemoryProvider()
     p2.initialize("sess-3", hermes_home=str(home))
     assert p2._session_start_leaf == 4
-    assert p2.system_prompt_block() == snap_before_restart
+    rebuilt = p2.system_prompt_block()
+    assert "Sess3 turn A" not in rebuilt
+    assert "Sess3 turn B" not in rebuilt
+    assert p2.system_prompt_block() == rebuilt  # deterministic byte-identical when unchanged
 
     # Compress with uningested tail turns + focus_topic="hyperbolic":
     # [S..C) MUST include leaves 4..5 (never empty!) AND surface L1:0 under Relevant Prior Context
@@ -764,16 +771,16 @@ def test_session_lifecycle_switch_branch_reset_undo_and_atomic_eviction(tmp_path
     assert st_solo.find_session_leaf_by_user_text("sess-solo", "boop") == 4
     st_solo.close()
 
-    # 7. Snapshot reclamation preserves structural start_leaf (S) forever while reclaiming old 32KB snapshots
+    # 7. Structural start_leaf (S) persists cleanly without snapshot cache or LRU eviction
     st_ev = AuraStore(db_path=tmp_path / "evict.db")
-    st_ev.set_session_state("ev-1", 1, "snap1", overwrite=True, max_retained=2)
-    st_ev.set_session_state("ev-2", 2, "snap2", overwrite=True, max_retained=2)
-    st_ev.set_session_state("ev-3", 3, "snap3", overwrite=True, max_retained=2)
-    assert st_ev.get_session_state("ev-1") == {"start_leaf": 1, "snapshot": None}
+    st_ev.set_session_start_leaf("ev-1", 1, overwrite=True)
+    st_ev.set_session_start_leaf("ev-2", 2, overwrite=True)
+    st_ev.set_session_start_leaf("ev-3", 3, overwrite=True)
     assert st_ev.get_session_start_leaf("ev-1") == 1
-    assert st_ev.get_session_snapshot("ev-1") is None
-    assert st_ev.get_session_state("ev-2") == {"start_leaf": 2, "snapshot": "snap2"}
-    assert st_ev.get_session_state("ev-3") == {"start_leaf": 3, "snapshot": "snap3"}
+    assert st_ev.get_session_start_leaf("ev-2") == 2
+    assert st_ev.get_session_start_leaf("ev-3") == 3
+    st_ev.clear_session_start_leaf("ev-1")
+    assert st_ev.get_session_start_leaf("ev-1") is None
     st_ev.close()
     mp.shutdown()
 
@@ -832,7 +839,7 @@ def test_authoritative_persistence_and_non_primary_engine_isolation(tmp_path: Pa
 
     verify = AuraStore(hermes_home=home)
     assert verify.leaf_count == 1  # subagent left primary aura.db completely untouched!
-    assert verify.get_session_state("subagent-42") is None
+    assert verify.get_session_start_leaf("subagent-42") is None
     verify.close()
 
 
@@ -872,8 +879,8 @@ def test_v2_to_v3_migration_and_message_metadata_grouping(tmp_path: Path) -> Non
     assert st.stats()["schema_version"] == SCHEMA_VERSION == 4
     assert st.leaf_count == 1
     assert st.get_node(0, 0) is not None
-    # Legacy meta session_state:* migrated into normalized session_states table
-    assert st.get_session_state("s-old") == {"start_leaf": 0, "snapshot": "legacy snap"}
+    # Legacy meta session_state:* migrated into slim session_states(session_id, start_leaf, updated_at)
+    assert st.get_session_start_leaf("s-old") == 0
     assert st._conn.execute("SELECT COUNT(*) FROM meta WHERE key LIKE 'session_state%'").fetchone()[0] == 0
     # Verify PK-indexable nodes_fts join (no full SCAN on nodes)
     plan = " ".join(

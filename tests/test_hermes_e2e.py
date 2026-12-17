@@ -452,10 +452,10 @@ def test_real_hermes_persistence_compaction_timeline_uid_and_branch_e2e(
         ])
         persistence.messages.append_batch(child_sid, [NewMessage.from_live(m) for m in branch_rows])
 
-        # Single-slot engine.on_session_start with Hermes's old_session_id kwarg inherits parent session state
+        # Single-slot engine.on_session_start with Hermes's old_session_id kwarg inherits parent start_leaf
         eng_rot = AuraContextEngine(context_length=200_000, hermes_home=real_home)
         eng_rot.on_session_start(str(child_sid), boundary_reason="compression", old_session_id=str(sid), hermes_home=str(real_home))
-        assert st.get_session_state(str(child_sid)) == st.get_session_state(str(sid))
+        assert st.get_session_start_leaf(str(child_sid)) == st.get_session_start_leaf(str(sid))
 
         # Catching up child_sid MUST ingest ONLY the 1 new turn (zero duplicates of copied parent turns!)
         branch_ingested = st.catch_up_session(persistence, str(child_sid))

@@ -52,12 +52,8 @@ CREATE TABLE IF NOT EXISTS session_cursors (
 CREATE TABLE IF NOT EXISTS session_states (
     session_id TEXT PRIMARY KEY,
     start_leaf INTEGER NOT NULL,
-    snapshot TEXT,
-    updated_at REAL NOT NULL,
-    seq INTEGER NOT NULL
+    updated_at REAL NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS idx_session_states_seq ON session_states (seq DESC);
 
 CREATE TABLE IF NOT EXISTS nodes (
     level INTEGER NOT NULL,
@@ -421,19 +417,30 @@ class AuraStore:
         )
 
     def _migrate_v3_session_states_if_needed(self) -> None:
-        """Additively migrate legacy ``meta`` ``session_state:*`` keys into normalized ``session_states``."""
+        """Migrate legacy ``meta`` keys or v4 snapshot-bearing ``session_states`` into slim ``(session_id, start_leaf, updated_at)``."""
+        # 1. If a pre-cleanup v4 table has redundant snapshot/seq columns, slim it down cleanly
+        cols = {str(r[1]) for r in self._conn.execute("PRAGMA table_info(session_states)").fetchall()}
+        if "snapshot" in cols or "seq" in cols:
+            self._conn.executescript(
+                """
+                DROP INDEX IF EXISTS idx_session_states_seq;
+                CREATE TABLE session_states_new (
+                    session_id TEXT PRIMARY KEY,
+                    start_leaf INTEGER NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                INSERT OR IGNORE INTO session_states_new(session_id, start_leaf, updated_at)
+                    SELECT session_id, start_leaf, updated_at FROM session_states;
+                DROP TABLE session_states;
+                ALTER TABLE session_states_new RENAME TO session_states;
+                """
+            )
+        # 2. Migrate any legacy meta session_state:* / session_start_leaf:* keys
         legacy_rows = self._conn.execute(
             "SELECT key, value FROM meta WHERE key LIKE 'session_state:%' OR key LIKE 'session_start_leaf:%'"
         ).fetchall()
         if not legacy_rows:
             return
-        raw_order = self._get_meta("session_state_order", "[]")
-        try:
-            order_list = [str(s) for s in json.loads(raw_order) if isinstance(s, str)]
-        except Exception:
-            order_list = []
-        order_rank = {sid: i + 1 for i, sid in enumerate(order_list)}
-        next_seq = max(order_rank.values(), default=0)
         now = time.time()
         migrated_sids: set[str] = set()
         for k, v in legacy_rows:
@@ -447,15 +454,9 @@ class AuraStore:
                 except Exception:
                     continue
                 if isinstance(obj, dict) and "start_leaf" in obj:
-                    seq = order_rank.get(sid)
-                    if seq is None:
-                        next_seq += 1
-                        seq = next_seq
-                    snap = str(obj["snapshot"]) if obj.get("snapshot") is not None else None
                     self._conn.execute(
-                        "INSERT OR IGNORE INTO session_states(session_id, start_leaf, snapshot, updated_at, seq) "
-                        "VALUES (?, ?, ?, ?, ?)",
-                        (sid, max(0, int(obj["start_leaf"])), snap, now, seq),
+                        "INSERT OR IGNORE INTO session_states(session_id, start_leaf, updated_at) VALUES (?, ?, ?)",
+                        (sid, max(0, int(obj["start_leaf"])), now),
                     )
                     migrated_sids.add(sid)
         for k, v in legacy_rows:
@@ -468,16 +469,9 @@ class AuraStore:
                     sl = max(0, int(str(v)))
                 except ValueError:
                     sl = 0
-                snap_row = self._conn.execute(
-                    "SELECT value FROM meta WHERE key = ?",
-                    (f"session_snapshot:{sid}",),
-                ).fetchone()
-                snap = str(snap_row[0]) if snap_row is not None else None
-                next_seq += 1
                 self._conn.execute(
-                    "INSERT OR IGNORE INTO session_states(session_id, start_leaf, snapshot, updated_at, seq) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (sid, sl, snap, now, next_seq),
+                    "INSERT OR IGNORE INTO session_states(session_id, start_leaf, updated_at) VALUES (?, ?, ?)",
+                    (sid, sl, now),
                 )
         self._conn.execute(
             "DELETE FROM meta WHERE key = 'session_state_order' "
@@ -635,119 +629,65 @@ class AuraStore:
             (session_id, int(last_row_id), float(ts), time.time()),
         )
 
-    def get_session_state(self, session_id: str) -> Optional[dict[str, Any]]:
-        """Return atomic per-session cache state ``{"start_leaf": int, "snapshot": str}``, or None."""
+    def get_session_start_leaf(self, session_id: str) -> Optional[int]:
+        """Return the structural ``[0..S)`` session-start leaf boundary for ``session_id``, or None."""
         if not session_id:
             return None
         with self._lock:
             row = self._conn.execute(
-                "SELECT start_leaf, snapshot FROM session_states WHERE session_id = ?",
+                "SELECT start_leaf FROM session_states WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
-            if row is not None:
-                return {
-                    "start_leaf": int(row[0]),
-                    "snapshot": str(row[1]) if row[1] is not None else None,
-                }
-            return None
+            return int(row[0]) if row is not None else None
 
-    def set_session_state(
-        self,
-        session_id: str,
-        start_leaf: int,
-        snapshot: Optional[str],
-        *,
-        overwrite: bool = False,
-        max_retained: int = 64,
-    ) -> None:
-        """Atomically persist ``(start_leaf, snapshot)`` for ``session_id`` with SQL anti-join LRU eviction."""
+    def set_session_start_leaf(self, session_id: str, start_leaf: int, *, overwrite: bool = False) -> None:
+        """Record the structural ``[0..S)`` leaf boundary for ``session_id`` so ``compress()`` never duplicates ``[0..S)``."""
         if not session_id:
             return
         now = time.time()
-        keep = max(1, int(max_retained))
         with self._lock:
             if overwrite:
                 self._conn.execute(
                     """
-                    INSERT INTO session_states(session_id, start_leaf, snapshot, updated_at, seq)
-                    VALUES (?, ?, ?, ?, COALESCE((SELECT MAX(seq) FROM session_states), 0) + 1)
+                    INSERT INTO session_states(session_id, start_leaf, updated_at)
+                    VALUES (?, ?, ?)
                     ON CONFLICT(session_id) DO UPDATE SET
                         start_leaf = excluded.start_leaf,
-                        snapshot = excluded.snapshot,
-                        updated_at = excluded.updated_at,
-                        seq = excluded.seq
+                        updated_at = excluded.updated_at
                     """,
-                    (session_id, max(0, int(start_leaf)), snapshot, now),
+                    (session_id, max(0, int(start_leaf)), now),
                 )
             else:
                 self._conn.execute(
-                    """
-                    INSERT OR IGNORE INTO session_states(session_id, start_leaf, snapshot, updated_at, seq)
-                    VALUES (?, ?, ?, ?, COALESCE((SELECT MAX(seq) FROM session_states), 0) + 1)
-                    """,
-                    (session_id, max(0, int(start_leaf)), snapshot, now),
+                    "INSERT OR IGNORE INTO session_states(session_id, start_leaf, updated_at) VALUES (?, ?, ?)",
+                    (session_id, max(0, int(start_leaf)), now),
                 )
-            # Reclaim large KV-prefix snapshots beyond the newest ``keep`` sessions while
-            # preserving structural ``start_leaf`` (S) forever so resuming old sessions keeps [0..S) disjoint.
-            self._conn.execute(
-                """
-                UPDATE session_states
-                SET snapshot = NULL
-                WHERE snapshot IS NOT NULL
-                  AND session_id NOT IN (
-                      SELECT session_id FROM session_states ORDER BY seq DESC LIMIT ?
-                  )
-                """,
-                (keep,),
-            )
             self._conn.commit()
 
-    def clear_session_state(self, session_id: str) -> None:
-        """Delete persisted session boundary/snapshot state (used on explicit ``/reset``)."""
+    def clear_session_start_leaf(self, session_id: str) -> None:
+        """Delete the stored ``S`` boundary for ``session_id`` (used on explicit ``/reset``)."""
         if not session_id:
             return
         with self._lock:
             self._conn.execute("DELETE FROM session_states WHERE session_id = ?", (session_id,))
             self._conn.commit()
 
-    def inherit_session_state(self, parent_session_id: str, child_session_id: str) -> Optional[dict[str, Any]]:
-        """Atomically copy ``parent_session_id``'s ``(start_leaf, snapshot)`` onto ``child_session_id`` in SQL."""
+    def inherit_session_start_leaf(self, parent_session_id: str, child_session_id: str) -> Optional[int]:
+        """Atomically copy ``parent_session_id``'s ``start_leaf`` boundary onto ``child_session_id`` in SQL."""
         if not parent_session_id or not child_session_id or parent_session_id == child_session_id:
-            return self.get_session_state(child_session_id)
+            return self.get_session_start_leaf(child_session_id)
         with self._lock:
             self._conn.execute(
                 """
-                INSERT OR IGNORE INTO session_states(session_id, start_leaf, snapshot, updated_at, seq)
-                SELECT ?, start_leaf, snapshot, ?, COALESCE((SELECT MAX(seq) FROM session_states), 0) + 1
+                INSERT OR IGNORE INTO session_states(session_id, start_leaf, updated_at)
+                SELECT ?, start_leaf, ?
                 FROM session_states
                 WHERE session_id = ?
                 """,
                 (child_session_id, time.time(), parent_session_id),
             )
             self._conn.commit()
-            return self.get_session_state(child_session_id)
-
-    def set_session_start_leaf(self, session_id: str, start_leaf: int, *, overwrite: bool = False) -> None:
-        """Record the disjoint ``S`` boundary for ``session_id`` so ``compress()`` never duplicates ``[0..S)``."""
-        if not session_id:
-            return
-        existing = self.get_session_state(session_id)
-        if not overwrite and existing is not None:
-            return
-        snap = existing["snapshot"] if existing is not None else None
-        self.set_session_state(session_id, start_leaf, snap, overwrite=True)
-
-    def get_session_start_leaf(self, session_id: str) -> Optional[int]:
-        """Return the ``[0..S)`` session-start boundary snapshotted into ``system_prompt_block()``, or None."""
-        state = self.get_session_state(session_id)
-        return int(state["start_leaf"]) if state is not None else None
-
-    def get_session_snapshot(self, session_id: str) -> Optional[str]:
-        """Return the persisted byte-stable ``[0..S)`` frontier snapshot for ``session_id``, if any."""
-        state = self.get_session_state(session_id)
-        if state is None:
-            return None
-        return state.get("snapshot")
+            return self.get_session_start_leaf(child_session_id)
 
     def highest_leaf_before_msg_id(self, session_id: str, before_msg_id: int) -> Optional[int]:
         """Return the highest ``L0`` leaf index for ``session_id`` whose ``lo_msg_id < before_msg_id``."""

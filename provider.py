@@ -48,7 +48,6 @@ class AuraMemoryProvider(MemoryProvider):
         self._agent_context: str = "primary"
         self._store: Optional[AuraStore] = None
         self._persistence: Any = None
-        self._system_block_snapshot: str = ""
         self._session_start_leaf: int = 0
 
     @property
@@ -103,41 +102,34 @@ class AuraMemoryProvider(MemoryProvider):
                 except Exception as exc:
                     logger.debug("Aura initial state.db replay skipped: %s", exc)
 
-        # Snapshot [0..S) frontier ONCE per session for byte-stable system_prompt_block().
-        # Coupled (start_leaf, snapshot) preserves identical prefix bytes across restarts/resumes/branches.
+        # Record the structural [0..S) boundary for this session so system_prompt_block()
+        # and ContextEngine.compress() stay strictly disjoint ([0..S) vs [S..C)).
+        # Hermes core itself owns system-prompt freezing & restart persistence in state.db
+        # (sessions.system_prompt) and intentionally calls system_prompt_block() again only
+        # at rebuild boundaries (compaction, /refresh-prompts, model/cwd change).
         resumed = kwargs.get("resumed")
         force_fresh = bool(kwargs.get("_force_fresh", False)) or (resumed is False)
         parent_sid = str(kwargs.get("parent_session_id") or "")
         if is_primary and self._session_id and parent_sid and parent_sid != self._session_id and not force_fresh:
-            store.inherit_session_state(parent_sid, self._session_id)
+            store.inherit_session_start_leaf(parent_sid, self._session_id)
 
-        existing_state = (
+        existing_start = (
             None
             if (force_fresh or not self._session_id or not is_primary)
-            else store.get_session_state(self._session_id)
+            else store.get_session_start_leaf(self._session_id)
         )
-        if existing_state is not None and existing_state.get("snapshot") is not None:
-            self._session_start_leaf = int(existing_state["start_leaf"])
-            self._system_block_snapshot = str(existing_state["snapshot"])
+        if existing_start is not None:
+            self._session_start_leaf = int(existing_start)
         else:
-            self._session_start_leaf = (
-                int(existing_state["start_leaf"]) if existing_state is not None else store.leaf_count
-            )
-            frontier = store.render_frontier(
-                lo_leaf=0,
-                hi_leaf=(self._session_start_leaf - 1) if self._session_start_leaf > 0 else -1,
-                include_reduce_hint=True,
-            )
-            self._system_block_snapshot = f"{_FRONTIER_HEADER}\n\n{frontier}" if frontier else ""
+            self._session_start_leaf = store.leaf_count
             if self._session_id and is_primary:
-                store.set_session_state(
+                store.set_session_start_leaf(
                     self._session_id,
                     self._session_start_leaf,
-                    self._system_block_snapshot,
                     overwrite=force_fresh,
                 )
 
-        # Level-triggered background catch-up when aux_summary is enabled (never mutates active snapshot)
+        # Level-triggered background catch-up when aux_summary is enabled
         if is_primary:
             self._aux.drain(store, limit=8)
 
@@ -180,8 +172,26 @@ class AuraMemoryProvider(MemoryProvider):
             logger.debug("Aura provider on_session_end skipped: %s", exc)
 
     def system_prompt_block(self) -> str:
-        """Return the session-snapshotted ``[0..S)`` frontier (100% cache-stable)."""
-        return self._system_block_snapshot
+        """Render the ``[0..S)`` cross-session frontier on demand when Hermes builds/rebuilds the prompt.
+
+        Hermes persists the full built prompt in ``state.db`` (``sessions.system_prompt``) across
+        turns and restarts, and intentionally calls ``system_prompt_block()`` again only at rebuild
+        boundaries (compaction, ``/refresh-prompts``, model/cwd change) — so rendering ``[0..S)``
+        directly stays byte-identical when unchanged and propagates improved reductions when rebuilt.
+        """
+        if self._session_start_leaf <= 0:
+            return ""
+        try:
+            store = self._open_store()
+            frontier = store.render_frontier(
+                lo_leaf=0,
+                hi_leaf=self._session_start_leaf - 1,
+                include_reduce_hint=True,
+            )
+            return f"{_FRONTIER_HEADER}\n\n{frontier}" if frontier else ""
+        except Exception as exc:
+            logger.debug("Aura system_prompt_block render skipped: %s", exc)
+            return ""
 
     def on_session_switch(
         self,
@@ -194,19 +204,18 @@ class AuraMemoryProvider(MemoryProvider):
     ) -> None:
         """Handle mid-process session transitions (/new, /reset, /resume, /branch, /undo, compression).
 
-        - ``reset=True`` (/new, /reset): discard stale snapshot so the fresh conversation sees all prior turns.
-        - ``parent_session_id`` with ``reset=False`` (/branch, rotated compression): inherit parent's exact
-          ``(start_leaf, snapshot)`` so the child preserves KV prefix-cache parity and disjoint ``[0..S)``.
-        - ``rewound=True`` (/undo) or same-id compression: keep existing ``(start_leaf, snapshot)`` untouched.
+        - ``reset=True`` (/new, /reset): clear boundary so the fresh conversation sees all prior turns.
+        - ``parent_session_id`` with ``reset=False`` (/branch, rotated compression): inherit parent's ``start_leaf``.
+        - ``rewound=True`` (/undo) or same-id compression: keep existing ``start_leaf`` untouched.
         """
         home = kwargs.get("hermes_home") or self._hermes_home
         store = self._open_store(home)
         is_primary = not is_non_primary_turn(self._agent_context)
         if is_primary and new_session_id:
             if reset:
-                store.clear_session_state(new_session_id)
+                store.clear_session_start_leaf(new_session_id)
             elif parent_session_id and parent_session_id != new_session_id:
-                store.inherit_session_state(parent_session_id, new_session_id)
+                store.inherit_session_start_leaf(parent_session_id, new_session_id)
         self.initialize(
             new_session_id,
             hermes_home=home,
