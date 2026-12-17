@@ -21,12 +21,10 @@ from agent.memory_provider import MemoryProvider, PRE_COMPRESS_CHECKPOINT_API_VE
 
 from .aux import AuxSummarizer
 from .config import AuraConfig, EDITABLE_KEYS, PLUGIN_NAME
-from .store import AuraStore
-from .tools import dispatch_tool_call, get_tool_schemas as _aura_tool_schemas
+from .store import AuraStore, is_non_primary_turn
+from .aura_tools import dispatch_tool_call, get_tool_schemas as _aura_tool_schemas
 
 logger = logging.getLogger(__name__)
-
-_NON_PRIMARY_CONTEXTS = frozenset({"cron", "subagent", "flush"})
 
 _FRONTIER_HEADER = (
     "## Aura Memory Tree (cross-session history before this session)\n"
@@ -92,17 +90,21 @@ class AuraMemoryProvider(MemoryProvider):
         store = self._open_store(self._hermes_home)
 
         # Deterministic catch-up from state.db on first boot / session start (primary sessions only)
-        if self._agent_context not in _NON_PRIMARY_CONTEXTS:
+        is_primary = not is_non_primary_turn(self._agent_context)
+        if is_primary:
             reader = self._open_persistence_reader()
             if reader is not None and store.leaf_count == 0:
                 try:
-                    store.replay_from_persistence(reader)
+                    # Replay only PRIOR sessions so [0..S) never swallows the active session's live prompt
+                    store.replay_from_persistence(
+                        reader,
+                        exclude_session_ids=(self._session_id,) if self._session_id else (),
+                    )
                 except Exception as exc:
                     logger.debug("Aura initial state.db replay skipped: %s", exc)
 
         # Snapshot [0..S) frontier ONCE per session for byte-stable system_prompt_block().
         # Coupled (start_leaf, snapshot) preserves identical prefix bytes across restarts/resumes/branches.
-        is_primary = self._agent_context not in _NON_PRIMARY_CONTEXTS
         resumed = kwargs.get("resumed")
         force_fresh = bool(kwargs.get("_force_fresh", False)) or (resumed is False)
         parent_sid = str(kwargs.get("parent_session_id") or "")
@@ -136,7 +138,7 @@ class AuraMemoryProvider(MemoryProvider):
                 )
 
         # Level-triggered background catch-up when aux_summary is enabled (never mutates active snapshot)
-        if self._agent_context not in _NON_PRIMARY_CONTEXTS:
+        if is_primary:
             self._aux.drain(store, limit=8)
 
     def sync_turn(
@@ -149,7 +151,7 @@ class AuraMemoryProvider(MemoryProvider):
         **kwargs: Any,
     ) -> None:
         """Idempotent turn sync + level-triggered aux drain (works in both dual-slot and memory-only mode)."""
-        if self._agent_context in _NON_PRIMARY_CONTEXTS:
+        if is_non_primary_turn(self._agent_context):
             return
         try:
             store = self._open_store()
@@ -165,14 +167,13 @@ class AuraMemoryProvider(MemoryProvider):
 
     def on_session_end(self, messages: list[dict[str, Any]]) -> None:
         """Flush any un-indexed turns and drain ready reductions at real session boundaries."""
-        if self._agent_context in _NON_PRIMARY_CONTEXTS:
+        if is_non_primary_turn(self._agent_context):
             return
         try:
             store = self._open_store()
             if self._session_id:
                 reader = self._open_persistence_reader()
-                if reader is not None:
-                    store.catch_up_session(reader, self._session_id)
+                store.sync_session_turns(self._session_id, persistence=reader, messages=messages)
             store.fold_frontier()
             self._aux.drain(store, limit=4)
         except Exception as exc:
@@ -200,7 +201,7 @@ class AuraMemoryProvider(MemoryProvider):
         """
         home = kwargs.get("hermes_home") or self._hermes_home
         store = self._open_store(home)
-        is_primary = self._agent_context not in _NON_PRIMARY_CONTEXTS
+        is_primary = not is_non_primary_turn(self._agent_context)
         if is_primary and new_session_id:
             if reset:
                 store.clear_session_state(new_session_id)
@@ -228,7 +229,7 @@ class AuraMemoryProvider(MemoryProvider):
         ``require_checkpoint=True``, any persistence failure propagates so Hermes
         blocks lossy compaction rather than losing turns.
         """
-        if self._agent_context in _NON_PRIMARY_CONTEXTS:
+        if is_non_primary_turn(self._agent_context):
             return ""
         try:
             store = self._open_store()

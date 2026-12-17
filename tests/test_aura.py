@@ -539,7 +539,7 @@ def test_v1_to_v2_migration_preserves_summaries_and_fts(tmp_path: Path) -> None:
         assert node.reduced_summary == "Migrated quantum crystal summary"
         assert node.reduced_source == "aux"
         assert node.anchor_index["anchors"] == ["#999"]
-        assert store.stats()["schema_version"] == 2
+        assert store.stats()["schema_version"] == 3
         res = store.recall("quantum crystal", role="summary")
         assert res["ok"] is True and res["count"] == 1
         assert res["hits"][0]["node"] == "L1:0"
@@ -776,3 +776,122 @@ def test_session_lifecycle_switch_branch_reset_undo_and_atomic_eviction(tmp_path
     assert st_ev.get_session_state("ev-3") == {"start_leaf": 3, "snapshot": "snap3"}
     st_ev.close()
     mp.shutdown()
+
+
+def test_authoritative_persistence_and_non_primary_engine_isolation(tmp_path: Path) -> None:
+    home = tmp_path / "hermes_home"
+    home.mkdir()
+
+    # 1. When persistence is present and already caught up (ingested == 0), sync_session_turns
+    # MUST NOT fall through to synthetic idx+1 IDs from in-memory messages (even when len(messages) > cursor).
+    store = AuraStore(hermes_home=home)
+    msgs_repo = FakeMessagesRepo()
+    msgs_repo.add_turn(
+        "s-auth",
+        [
+            FakeRow(id=1, session_id="s-auth", role="user", content="Real DB turn 1"),
+            FakeRow(id=2, session_id="s-auth", role="assistant", content="Real DB reply 1"),
+        ],
+    )
+    persistence = FakePersistence(
+        [FakeSessionEntry(session_id="s-auth", source="cli", started_at=1700000000.0)],
+        msgs_repo,
+    )
+    assert store.sync_session_turns("s-auth", persistence=persistence) == 1
+    assert store.leaf_count == 1
+    # Now pass a longer in-memory messages list (synthetic IDs 1..6 > DB cursor 2) alongside persistence:
+    inflated_msgs = [
+        {"role": "user", "content": "Real DB turn 1"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "tc1", "function": {"name": "read_file"}}]},
+        {"role": "tool", "name": "read_file", "content": "file data"},
+        {"role": "assistant", "content": "Real DB reply 1"},
+        {"role": "user", "content": "Unsaved synthetic turn 2"},
+        {"role": "assistant", "content": "Unsaved synthetic reply 2"},
+    ]
+    assert store.sync_session_turns("s-auth", persistence=persistence, messages=inflated_msgs) == 0
+    assert store.leaf_count == 1  # persistence stayed authoritative; zero synthetic ID collisions!
+    store.close()
+
+    # 2. Non-primary AuraContextEngine (subagent / cron) NEVER writes to primary aura.db,
+    # yet still compacts long ephemeral conversations with strict role alternation.
+    eng = AuraContextEngine(context_length=200_000, hermes_home=home)
+    eng.on_session_start("subagent-42", hermes_home=str(home), agent_context="subagent")
+    sub_msgs: list[dict[str, Any]] = [{"role": "system", "content": "Subagent prompt"}]
+    for i in range(6):
+        sub_msgs.append({"role": "user", "content": f"Subagent step {i} touching /sub/file_{i}.py"})
+        sub_msgs.append({"role": "assistant", "content": f"Subagent done {i}"})
+    eng.on_turn_complete(sub_msgs, usage={"prompt_tokens": 500, "completion_tokens": 50})
+    compacted = eng.compress(sub_msgs, current_tokens=180_000)
+    eng.on_session_end("subagent-42", sub_msgs)
+
+    assert len(compacted) < len(sub_msgs)
+    assert any("EPHEMERAL WORKING SUMMARY" in str(m.get("content", "")) for m in compacted)
+    non_sys = [str(m.get("role", "")).lower() for m in compacted if str(m.get("role", "")).lower() != "system"]
+    for prev, nxt in zip(non_sys, non_sys[1:]):
+        assert not (prev == "user" and nxt == "user"), f"Adjacent user roles in subagent compress: {non_sys}"
+
+    verify = AuraStore(hermes_home=home)
+    assert verify.leaf_count == 1  # subagent left primary aura.db completely untouched!
+    assert verify.get_session_state("subagent-42") is None
+    verify.close()
+
+
+def test_v2_to_v3_migration_and_message_metadata_grouping(tmp_path: Path) -> None:
+    import sqlite3
+    from aura.store import SCHEMA_VERSION, group_message_turns
+
+    # 1. Create a v2 database (without anchor_uid column or ingested_uids table) and verify additive v3 upgrade
+    db = tmp_path / "v2_upgrade.db"
+    conn = sqlite3.connect(str(db))
+    conn.executescript(
+        """
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE session_cursors (session_id TEXT PRIMARY KEY, last_row_id INTEGER NOT NULL DEFAULT 0, last_timestamp REAL NOT NULL DEFAULT 0.0, updated_at REAL NOT NULL DEFAULT 0.0);
+        CREATE TABLE nodes (
+            level INTEGER NOT NULL, idx INTEGER NOT NULL, lo_leaf INTEGER NOT NULL, hi_leaf INTEGER NOT NULL,
+            session_id TEXT NOT NULL, lo_msg_id INTEGER NOT NULL, hi_msg_id INTEGER NOT NULL,
+            ts_start REAL NOT NULL DEFAULT 0.0, ts_end REAL NOT NULL DEFAULT 0.0,
+            digest TEXT NOT NULL, anchor_index_json TEXT NOT NULL,
+            reduced_summary TEXT, reduced_source TEXT, reduce_due INTEGER NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL DEFAULT 0.0, PRIMARY KEY (level, idx)
+        );
+        CREATE TABLE segments (seg_id INTEGER PRIMARY KEY AUTOINCREMENT, leaf_idx INTEGER NOT NULL, session_id TEXT NOT NULL, msg_id INTEGER NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, timestamp REAL NOT NULL DEFAULT 0.0);
+        INSERT INTO meta(key, value) VALUES ('schema_version', '2'), ('leaf_count', '1'), ('frontier_parts', '[[0, 0]]');
+        INSERT INTO nodes VALUES (0, 0, 0, 0, 's-old', 10, 11, 100.0, 101.0, 'user: legacy turn', '{"user_asks":["legacy turn"],"files":[],"spills":[],"errors":[],"actions":[],"anchors":[],"sessions":["s-old"],"turn_count":1}', NULL, NULL, 0, 101.0);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    st = AuraStore(db_path=db)
+    assert st.stats()["schema_version"] == SCHEMA_VERSION == 3
+    assert st.leaf_count == 1
+    assert st.get_node(0, 0) is not None
+    # Updating existing v2 leaf via physical (session_id, lo_msg_id) backfills anchor_uid & ingested_uids cleanly
+    updated = st.ingest_turn(
+        "s-old",
+        [
+            {"id": 10, "role": "user", "content": "legacy turn", "message_uid": "uid-legacy-10", "timestamp": 100.0},
+            {"id": 12, "role": "assistant", "content": "completed after upgrade", "message_uid": "uid-legacy-12", "timestamp": 102.0},
+        ],
+    )
+    assert updated is not None and updated.idx == 0 and st.leaf_count == 1
+    assert st.find_earliest_leaf_by_uids(["uid-legacy-12"]) == 0
+    st.close()
+
+    # 2. group_message_turns respects _compressed_summary, model_only, display_kind, _row_id, and message_uid
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Real turn 1", "_row_id": 50, "message_uid": "u50"},
+        {"role": "assistant", "content": "Bridge", "display_metadata": {"model_only": True}},
+        {"role": "user", "content": "Handoff summary", "_compressed_summary": True},
+        {"role": "assistant", "content": "Real reply 1", "_row_id": 51, "message_uid": "u51"},
+        {"role": "user", "content": "Refused prompt", "display_kind": "content_refused"},
+        {"role": "user", "content": "Steer msg", "display_kind": "steer", "_row_id": 52, "message_uid": "u52"},
+        {"role": "assistant", "content": "Steer reply", "_row_id": 53, "message_uid": "u53"},
+    ]
+    grouped = group_message_turns(msgs)
+    assert len(grouped) == 2
+    assert [m["id"] for m in grouped[0]] == [50, 51]
+    assert [m["message_uid"] for m in grouped[0]] == ["u50", "u51"]
+    assert [m["id"] for m in grouped[1]] == [52, 53]

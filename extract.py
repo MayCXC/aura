@@ -12,7 +12,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
 # Defensive text hygiene (ANSI escapes, control chars, inline <think> / harness tags, base64 blobs)
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -329,6 +329,40 @@ class TurnProjection:
     digest: str
     anchor_index: dict[str, Any]
     segments: tuple[RoleSegment, ...] = field(default_factory=tuple)
+    anchor_uid: Optional[str] = None
+    row_uids: tuple[tuple[str, int], ...] = field(default_factory=tuple)
+
+
+def _row_msg_id(row: Any, fallback: int) -> int:
+    for key in ("id", "_row_id"):
+        raw_id = _row_attr(row, key, None)
+        if raw_id is not None and not isinstance(raw_id, bool):
+            try:
+                return int(raw_id)
+            except (TypeError, ValueError):
+                continue
+    return fallback
+
+
+def _row_message_uid(row: Any) -> Optional[str]:
+    uid = _row_attr(row, "message_uid", None)
+    if isinstance(uid, str):
+        s = uid.strip()
+        if s:
+            return s
+    return None
+
+
+def _is_model_only_or_hidden_row(row: Any) -> bool:
+    if bool(_row_attr(row, "compressed_summary", False)) or bool(_row_attr(row, "_compressed_summary", False)):
+        return True
+    dk = str(_row_attr(row, "display_kind", "") or "").strip().lower()
+    if dk == "hidden":
+        return True
+    dm = _row_attr(row, "display_metadata", None)
+    if isinstance(dm, Mapping) and bool(dm.get("model_only")):
+        return True
+    return False
 
 
 def format_date(ts: float) -> str:
@@ -359,14 +393,19 @@ def project_turn(
 
     msg_ids: list[int] = []
     timestamps: list[float] = []
+    anchor_uid: Optional[str] = None
+    row_uids: list[tuple[str, int]] = []
+    seen_uids: set[str] = set()
 
     for idx, row in enumerate(rows):
-        raw_id = _row_attr(row, "id", idx)
-        try:
-            msg_id = int(raw_id) if raw_id is not None else idx
-        except (TypeError, ValueError):
-            msg_id = idx
+        if _is_model_only_or_hidden_row(row):
+            continue
+        msg_id = _row_msg_id(row, idx)
         msg_ids.append(msg_id)
+        uid = _row_message_uid(row)
+        if uid and uid not in seen_uids:
+            seen_uids.add(uid)
+            row_uids.append((uid, msg_id))
 
         raw_ts = _row_attr(row, "timestamp", 0.0)
         try:
@@ -380,6 +419,8 @@ def project_turn(
         content = clean_text(_row_attr(row, "content", ""))
 
         if role == "user":
+            if anchor_uid is None and uid:
+                anchor_uid = uid
             if content:
                 user_asks.append(content)
                 raw_anchor_pool.append(content)
@@ -459,6 +500,8 @@ def project_turn(
         digest=digest,
         anchor_index=anchor_index,
         segments=tuple(segments),
+        anchor_uid=anchor_uid,
+        row_uids=tuple(row_uids),
     )
 
 
@@ -540,7 +583,9 @@ def render_preview_rows(rows: Sequence[Any], *, tool_preview_chars: int = 300) -
     """Render a leaf's raw TranscriptRows as a bounded preview (user/assistant + 1-line tool pointers)."""
     lines: list[str] = []
     for idx, row in enumerate(rows):
-        raw_id = _row_attr(row, "id", idx)
+        if _is_model_only_or_hidden_row(row):
+            continue
+        raw_id = _row_msg_id(row, idx)
         role = str(_row_attr(row, "role", "") or "").strip().lower()
         content = clean_text(_row_attr(row, "content", ""))
         if role == "user":

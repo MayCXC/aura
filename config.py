@@ -120,8 +120,15 @@ class AuraConfig:
 
 
 def _parse_yaml_file(cfg_path: Path) -> dict[str, Any]:
-    """Parse a YAML config file using PyYAML or ruamel.yaml (whichever the runtime ships)."""
+    """Parse a YAML config file using Hermes's public ``hermes_yaml.safe_load`` (with standalone fallback)."""
     text = cfg_path.read_text(encoding="utf-8")
+    try:
+        from hermes_yaml import safe_load as hermes_safe_load
+
+        loaded = hermes_safe_load(text)
+        return loaded if isinstance(loaded, dict) else {}
+    except ImportError:
+        pass
     try:
         import yaml  # type: ignore[import-not-found]
 

@@ -24,8 +24,8 @@ from agent.context_engine import ContextEngine
 from .aux import AuxSummarizer
 from .config import AuraConfig, PLUGIN_NAME, resolve_config
 from .extract import _is_tool_error, clean_text, extract_anchors, one_line
-from .store import AuraStore
-from .tools import dispatch_tool_call, get_tool_schemas as _aura_tool_schemas
+from .store import AuraStore, is_non_primary_turn
+from .aura_tools import dispatch_tool_call, get_tool_schemas as _aura_tool_schemas
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +59,76 @@ def _strip_leading_orphan_tools(tail: list[dict[str, Any]]) -> list[dict[str, An
     while idx < len(tail) and str(tail[idx].get("role") or "").strip().lower() == "tool":
         idx += 1
     return tail[idx:]
+
+
+def _copy_for_compaction(msg: dict[str, Any], *, compaction_tail: bool = False) -> dict[str, Any]:
+    """Shallow-copy a message for ``compress()`` output with ``_db_persisted`` stripped (#57491).
+
+    Hermes's compaction commit expects carried tail rows to carry ``_compaction_tail=True``
+    (#86366) while retaining ``message_uid``, ``_row_id``, and ``_db_row_snapshot`` so
+    originals are archived/rewound cleanly without duplicating live rows in ``DISPLAY``.
+    """
+    copied = {k: v for k, v in msg.items() if k != "_db_persisted"}
+    if compaction_tail:
+        copied["_compaction_tail"] = True
+    return copied
+
+
+def _assemble_compacted(
+    system_msgs: list[dict[str, Any]],
+    head: list[dict[str, Any]],
+    tail: list[dict[str, Any]],
+    summary_content: str,
+    *,
+    to_compact: list[dict[str, Any]],
+    tail_ack: str,
+) -> list[dict[str, Any]]:
+    """Assemble strict-alternation ``compress()`` output honoring Hermes's compaction metadata contract."""
+    summary_msg: dict[str, Any] = {
+        "role": "user",
+        "content": summary_content,
+        "_compressed_summary": True,
+    }
+    # Anchor timestamp to the summarized span so background compaction never bumps MAX(timestamp) (#166359)
+    summary_ts = max(
+        (
+            float(ts)
+            for m in to_compact
+            if isinstance(m, dict)
+            and not isinstance(ts := m.get("timestamp"), bool)
+            and isinstance(ts, (int, float))
+            and ts > 0
+        ),
+        default=None,
+    )
+    if summary_ts is not None:
+        summary_msg["timestamp"] = summary_ts
+    # Preserve connector data_use requirements across compaction
+    data_use = sorted(
+        {
+            str(r)
+            for m in to_compact
+            if isinstance(m, dict)
+            for r in (m.get("data_use") or ())
+            if isinstance(r, str) and r
+        }
+    )
+    if data_use:
+        summary_msg["data_use"] = data_use
+
+    out: list[dict[str, Any]] = [_copy_for_compaction(m) for m in system_msgs]
+    for m in head:
+        if m.get("_compressed_summary"):
+            continue
+        out.append(_copy_for_compaction(m))
+    # Preserve strict role alternation between head / summary_msg / tail; mark bridges model_only so DISPLAY stays clean
+    if out and str(out[-1].get("role") or "").strip().lower() == "user":
+        out.append({"role": "assistant", "content": "Noted.", "display_metadata": {"model_only": True}})
+    out.append(summary_msg)
+    if tail and str(tail[0].get("role") or "").strip().lower() == "user":
+        out.append({"role": "assistant", "content": tail_ack, "display_metadata": {"model_only": True}})
+    out.extend(_copy_for_compaction(m, compaction_tail=True) for m in tail)
+    return out
 
 
 def _collect_working_state(compacted_messages: list[dict[str, Any]]) -> str:
@@ -115,6 +185,7 @@ class AuraContextEngine(ContextEngine):
         self.compression_count = 0
 
         self._session_id: str = ""
+        self._agent_context: str = "primary"
         self._session_db: Any = None
         self._persistence: Any = None
         self._store: Optional[AuraStore] = None
@@ -173,6 +244,8 @@ class AuraContextEngine(ContextEngine):
     def on_session_start(self, session_id: str, **kwargs: Any) -> None:
         if session_id:
             self._session_id = str(session_id)
+        if kwargs.get("agent_context"):
+            self._agent_context = str(kwargs["agent_context"]).strip().lower()
         if kwargs.get("persistence") is not None:
             self._persistence = kwargs["persistence"]
         raw_home = kwargs.get("hermes_home")
@@ -187,8 +260,8 @@ class AuraContextEngine(ContextEngine):
             self.context_length = int(kwargs["context_length"])
         if kwargs.get("model"):
             self._model = str(kwargs["model"])
-        parent_sid = str(kwargs.get("parent_session_id") or "")
-        if self._session_id and parent_sid and parent_sid != self._session_id:
+        parent_sid = str(kwargs.get("parent_session_id") or kwargs.get("old_session_id") or "")
+        if not is_non_primary_turn(self._agent_context) and self._session_id and parent_sid and parent_sid != self._session_id:
             try:
                 self._get_store().inherit_session_state(parent_sid, self._session_id)
             except Exception:
@@ -200,21 +273,23 @@ class AuraContextEngine(ContextEngine):
         self.last_completion_tokens = 0
         self.last_total_tokens = 0
         self.compression_count = 0
-        if self._session_id:
+        if self._session_id and not is_non_primary_turn(self._agent_context):
             try:
                 self._get_store().clear_session_state(self._session_id)
             except Exception as exc:
                 logger.debug("Aura on_session_reset state clear skipped: %s", exc)
 
     def on_session_end(self, session_id: str = "", messages: Optional[list[dict[str, Any]]] = None) -> None:
-        try:
-            store = self._get_store()
-            if self._persistence is not None and (session_id or self._session_id):
-                store.catch_up_session(self._persistence, session_id or self._session_id)
-            store.fold_frontier(context_length=self.context_length)
-            self._aux.drain(store, limit=4)
-        except Exception as exc:
-            logger.debug("Aura on_session_end flush skipped: %s", exc)
+        if not is_non_primary_turn(self._agent_context):
+            try:
+                store = self._get_store()
+                sid = str(session_id or self._session_id)
+                if sid:
+                    store.sync_session_turns(sid, persistence=self._persistence, messages=messages)
+                store.fold_frontier(context_length=self.context_length)
+                self._aux.drain(store, limit=4)
+            except Exception as exc:
+                logger.debug("Aura on_session_end flush skipped: %s", exc)
         if self._store is not None:
             self._store.close()
             self._store = None
@@ -286,8 +361,8 @@ class AuraContextEngine(ContextEngine):
             self.update_from_response(usage)
         if kwargs.get("interrupted") or kwargs.get("failed"):
             return
-        # Skip detached/background review agents (no bound session_id) so skill/memory reviewers never pollute the tree
-        if not self._session_id:
+        # Skip detached, subagent, fork, and cron turns so non-primary runs never pollute primary aura.db
+        if not self._session_id or is_non_primary_turn(self._agent_context):
             return
         try:
             store = self._get_store()
@@ -338,6 +413,28 @@ class AuraContextEngine(ContextEngine):
         if not to_compact:
             return messages
 
+        # Non-primary runs (subagents, detached forks, cron) compact in-memory without writing into primary aura.db
+        if is_non_primary_turn(self._agent_context):
+            sections = [
+                "[CONTEXT COMPACTION — EPHEMERAL WORKING SUMMARY]",
+                f"Compacted {len(to_compact)} message(s) from non-primary session.",
+            ]
+            if focus_topic and focus_topic.strip():
+                sections.append(f"Focus topic: {focus_topic.strip()}")
+            working_state = _collect_working_state(to_compact)
+            if working_state:
+                sections.append(f"## Working State\n{working_state}")
+            out = _assemble_compacted(
+                system_msgs,
+                head,
+                tail,
+                "\n\n".join(sections),
+                to_compact=to_compact,
+                tail_ack="Continuing from the active working tail.",
+            )
+            self.compression_count += 1
+            return out
+
         store = self._get_store()
         # Ensure turns in the compacted prefix are indexed in aura.db (single canonical path, idempotent)
         store.sync_session_turns(
@@ -349,23 +446,38 @@ class AuraContextEngine(ContextEngine):
         store.fold_frontier(context_length=self.context_length)
         self._aux.drain(store, limit=4)
 
-        # Disjoint span [S..C): compute exact hi_leaf from compacted boundary rather than subtracting tail length
+        # Disjoint span [S..C): compute exact hi_leaf from carried tail's stable Hermes identity
         session_start = store.get_session_start_leaf(self._session_id) if self._session_id else None
         lo_leaf = session_start if session_start is not None else 0
 
         hi_leaf: Optional[int] = None
         if self._session_id:
-            tail_ids = [
-                int(m["id"])
+            # 1. Exact O(1) lookup via Hermes's durable message_uid (survives compaction/branch/repeated prompts)
+            tail_uids = [
+                str(u).strip()
                 for m in tail
-                if isinstance(m.get("id"), int) and int(m["id"]) > 0
+                if isinstance((u := m.get("message_uid")), str) and u.strip()
             ]
-            if tail_ids:
-                hi_leaf = store.highest_leaf_before_msg_id(self._session_id, min(tail_ids))
+            if tail_uids:
+                earliest_tail_leaf = store.find_earliest_leaf_by_uids(tail_uids)
+                if earliest_tail_leaf is not None:
+                    hi_leaf = earliest_tail_leaf - 1
+            # 2. Physical row-id fallback (_row_id on live Hermes dicts, id on synthetic dicts)
             if hi_leaf is None:
-                # Match the first genuine user turn in `tail` against ingested leaves of this session
+                tail_ids = [
+                    int(rid)
+                    for m in tail
+                    for rid in (m.get("_row_id"), m.get("id"))
+                    if isinstance(rid, int) and not isinstance(rid, bool) and rid > 0
+                ]
+                if tail_ids:
+                    hi_leaf = store.highest_leaf_before_msg_id(self._session_id, min(tail_ids))
+            # 3. Last-resort text fallback (only for persistence-less synthetic dicts lacking uids and row ids)
+            if hi_leaf is None:
                 for m in tail:
                     if str(m.get("role") or "").strip().lower() == "user":
+                        if m.get("_compressed_summary"):
+                            continue
                         u_txt = str(m.get("content") or "")
                         if u_txt.lstrip().startswith("[CONTEXT COMPACTION"):
                             continue
@@ -442,22 +554,14 @@ class AuraContextEngine(ContextEngine):
         if memory_context and memory_context.strip() and "aura_checkpoint:" not in memory_context:
             sections.append(f"## Provider Context\n{one_line(clean_text(memory_context), 1_500)}")
 
-        summary_msg = {"role": "user", "content": "\n\n".join(sections)}
-
-        out: list[dict[str, Any]] = list(system_msgs)
-        out.extend(head)
-        # Preserve strict role alternation between head / summary_msg / tail
-        if out and str(out[-1].get("role") or "").strip().lower() == "user":
-            out.append({"role": "assistant", "content": "Noted."})
-        out.append(summary_msg)
-        if tail and str(tail[0].get("role") or "").strip().lower() == "user":
-            out.append(
-                {
-                    "role": "assistant",
-                    "content": "Aura memory frontier loaded. Continuing from the active working tail.",
-                }
-            )
-        out.extend(tail)
+        out = _assemble_compacted(
+            system_msgs,
+            head,
+            tail,
+            "\n\n".join(sections),
+            to_compact=to_compact,
+            tail_ack="Aura memory frontier loaded. Continuing from the active working tail.",
+        )
 
         self.compression_count += 1
         return out

@@ -32,8 +32,9 @@ from .extract import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _HIDDEN_SESSION_SOURCES = frozenset({"subagent", "kanban", "tool"})
+_NON_HUMAN_USER_DISPLAY_KINDS = frozenset({"hidden", "failed_turn", "content_refused", "async_delegation_complete"})
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -64,6 +65,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     reduced_source TEXT,
     reduce_due INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL DEFAULT 0.0,
+    anchor_uid TEXT,
     PRIMARY KEY (level, idx)
 );
 
@@ -82,6 +84,15 @@ CREATE TABLE IF NOT EXISTS segments (
 
 CREATE INDEX IF NOT EXISTS idx_segments_leaf ON segments (leaf_idx);
 CREATE INDEX IF NOT EXISTS idx_segments_session_msg ON segments (session_id, msg_id);
+
+CREATE TABLE IF NOT EXISTS ingested_uids (
+    msg_uid TEXT PRIMARY KEY,
+    leaf_idx INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    msg_id INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ingested_uids_leaf ON ingested_uids (leaf_idx);
 """
 
 
@@ -213,36 +224,99 @@ class TreeNode:
         return len(self.render_line().encode("utf-8")) + 1
 
 
-def split_openai_turns(messages: Sequence[Mapping[str, Any]]) -> list[list[dict[str, Any]]]:
-    """Partition an OpenAI-format message list into logical user turns (fallback when persistence is absent)."""
+def _row_field(row: Any, key: str, default: Any = None) -> Any:
+    if isinstance(row, Mapping):
+        return row.get(key, default)
+    return getattr(row, key, default)
+
+
+def _is_compaction_summary_row(row: Any) -> bool:
+    """True for Hermes compaction handoffs (structured flag or defensive legacy banner prefix)."""
+    if bool(_row_field(row, "compressed_summary", False)) or bool(_row_field(row, "_compressed_summary", False)):
+        return True
+    raw = _row_field(row, "content", "")
+    if isinstance(raw, str) and raw.lstrip().startswith(("[CONTEXT COMPACTION", "[CONTEXT SUMMARY]:")):
+        return True
+    return False
+
+
+def _is_model_only_or_hidden(row: Any) -> bool:
+    dk = str(_row_field(row, "display_kind", "") or "").strip().lower()
+    if dk == "hidden":
+        return True
+    dm = _row_field(row, "display_metadata", None)
+    return isinstance(dm, Mapping) and bool(dm.get("model_only"))
+
+
+def group_message_turns(messages: Sequence[Mapping[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Partition an in-memory Hermes message list into logical user turns (used ONLY when persistence is absent).
+
+    Respects Hermes message metadata (``_compressed_summary``, ``display_kind``,
+    ``display_metadata.model_only``, ``_row_id``, ``message_uid``) rather than naive role checks.
+    """
     turns: list[list[dict[str, Any]]] = []
     current: list[dict[str, Any]] = []
     for idx, msg in enumerate(messages):
         if not isinstance(msg, Mapping):
             continue
+        if _is_compaction_summary_row(msg) or _is_model_only_or_hidden(msg):
+            continue
         role = str(msg.get("role") or "").strip().lower()
         if role == "system":
             continue
         if role == "user":
+            dk = str(msg.get("display_kind") or "").strip().lower()
+            if dk in _NON_HUMAN_USER_DISPLAY_KINDS:
+                continue
             if current:
                 turns.append(current)
-            raw_content = str(msg.get("content") or "")
-            if raw_content.lstrip().startswith("[CONTEXT COMPACTION"):
-                current = []
-                continue
             enriched = dict(msg)
-            enriched.setdefault("id", idx + 1)
+            if "id" not in enriched:
+                raw_rid = enriched.get("_row_id")
+                enriched["id"] = int(raw_rid) if isinstance(raw_rid, int) and not isinstance(raw_rid, bool) and raw_rid > 0 else (idx + 1)
             current = [enriched]
         elif current:
             enriched = dict(msg)
-            enriched.setdefault("id", idx + 1)
+            if "id" not in enriched:
+                raw_rid = enriched.get("_row_id")
+                enriched["id"] = int(raw_rid) if isinstance(raw_rid, int) and not isinstance(raw_rid, bool) and raw_rid > 0 else (idx + 1)
             current.append(enriched)
     if current:
         turns.append(current)
     return turns
 
 
-_REVIEW_PROMPT_PREFIX = "Review the conversation above and update"
+_NON_PRIMARY_AGENT_CONTEXTS = frozenset({"cron", "subagent", "flush"})
+
+
+def is_non_primary_turn(agent_context: str = "primary") -> bool:
+    """True when running inside a non-primary Hermes execution (subagent, detached fork, cron, hidden source).
+
+    Uses Hermes's public ``hermes_cli.plugin_session`` and ``cron.execution_identity``
+    APIs so both ``AuraMemoryProvider`` and ``AuraContextEngine`` enforce the exact same
+    isolation boundary without improvised prompt-string matching.
+    """
+    if str(agent_context or "primary").strip().lower() in _NON_PRIMARY_AGENT_CONTEXTS:
+        return True
+    try:
+        from hermes_cli.plugin_session import fork_origin, in_delegated_child, session_source
+
+        if in_delegated_child():
+            return True
+        if fork_origin():
+            return True
+        if str(session_source() or "").strip().lower() in _HIDDEN_SESSION_SOURCES:
+            return True
+    except Exception:
+        pass
+    try:
+        from cron.execution_identity import current_cron_execution
+
+        if current_cron_execution() is not None:
+            return True
+    except Exception:
+        pass
+    return False
 
 
 class AuraStore:
@@ -287,10 +361,26 @@ class AuraStore:
             self._conn.execute("CREATE INDEX IF NOT EXISTS idx_nodes_reduce_due ON nodes (reduce_due, level, idx)")
         return migrated
 
+    def _migrate_v2_if_needed(self) -> None:
+        """Additively migrate v2 databases to v3 (logical ``message_uid`` identity on leaves and ingested rows)."""
+        existing = self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='nodes'"
+        ).fetchone()
+        if existing is None:
+            return
+        cols = {str(r[1]) for r in self._conn.execute("PRAGMA table_info(nodes)").fetchall()}
+        if "anchor_uid" not in cols:
+            self._conn.execute("ALTER TABLE nodes ADD COLUMN anchor_uid TEXT")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_nodes_anchor_uid ON nodes (anchor_uid) "
+            "WHERE level = 0 AND anchor_uid IS NOT NULL"
+        )
+
     def _init_schema(self) -> None:
         with self._lock:
             migrated = self._migrate_v1_if_needed()
             self._conn.executescript(_SCHEMA_SQL)
+            self._migrate_v2_if_needed()
             rebuild_nodes_fts = migrated
             try:
                 self._conn.execute(
@@ -577,6 +667,28 @@ class AuraStore:
             ).fetchone()
             return int(row[0]) if row is not None and row[0] is not None else None
 
+    def find_earliest_leaf_by_uids(self, msg_uids: Sequence[str]) -> Optional[int]:
+        """Return the earliest ``L0`` leaf index covering any of ``msg_uids`` (Hermes's stable message identity)."""
+        cleaned = [str(u).strip() for u in msg_uids if isinstance(u, str) and u.strip()]
+        if not cleaned:
+            return None
+        placeholders = ",".join("?" for _ in cleaned)
+        with self._lock:
+            found: list[int] = []
+            row = self._conn.execute(
+                f"SELECT MIN(leaf_idx) FROM ingested_uids WHERE msg_uid IN ({placeholders})",
+                cleaned,
+            ).fetchone()
+            if row is not None and row[0] is not None:
+                found.append(int(row[0]))
+            row2 = self._conn.execute(
+                f"SELECT MIN(idx) FROM nodes WHERE level = 0 AND anchor_uid IN ({placeholders})",
+                cleaned,
+            ).fetchone()
+            if row2 is not None and row2[0] is not None:
+                found.append(int(row2[0]))
+            return min(found) if found else None
+
     def highest_leaf_for_session(self, session_id: str) -> Optional[int]:
         """Return the highest ``L0`` leaf index ingested for ``session_id``, or None."""
         if not session_id:
@@ -667,13 +779,13 @@ class AuraStore:
             (nkey, node.digest, node.reduced_summary or "", anchors_text),
         )
 
-    def _upsert_node(self, node: TreeNode) -> None:
+    def _upsert_node(self, node: TreeNode, *, anchor_uid: Optional[str] = None) -> None:
         self._conn.execute(
             """
             INSERT INTO nodes(
                 level, idx, lo_leaf, hi_leaf, session_id, lo_msg_id, hi_msg_id,
-                ts_start, ts_end, digest, anchor_index_json, reduced_summary, reduced_source, reduce_due, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ts_start, ts_end, digest, anchor_index_json, reduced_summary, reduced_source, reduce_due, created_at, anchor_uid
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(level, idx) DO UPDATE SET
                 lo_leaf = excluded.lo_leaf,
                 hi_leaf = excluded.hi_leaf,
@@ -686,7 +798,8 @@ class AuraStore:
                 anchor_index_json = excluded.anchor_index_json,
                 reduced_summary = COALESCE(nodes.reduced_summary, excluded.reduced_summary),
                 reduced_source = COALESCE(nodes.reduced_source, excluded.reduced_source),
-                reduce_due = CASE WHEN nodes.reduced_summary IS NOT NULL THEN 0 ELSE MAX(nodes.reduce_due, excluded.reduce_due) END
+                reduce_due = CASE WHEN nodes.reduced_summary IS NOT NULL THEN 0 ELSE MAX(nodes.reduce_due, excluded.reduce_due) END,
+                anchor_uid = COALESCE(nodes.anchor_uid, excluded.anchor_uid)
             """,
             (
                 node.level,
@@ -704,11 +817,38 @@ class AuraStore:
                 node.reduced_source,
                 1 if node.reduce_due else 0,
                 time.time(),
+                anchor_uid,
             ),
         )
         refreshed = self.get_node(node.level, node.idx)
         if refreshed is not None:
             self._sync_node_fts(refreshed)
+
+    def _has_unseen_uids(self, uids: Sequence[str]) -> bool:
+        cleaned = [u for u in uids if u]
+        if not cleaned:
+            return False
+        placeholders = ",".join("?" for _ in cleaned)
+        found = int(
+            self._conn.execute(
+                f"SELECT COUNT(DISTINCT msg_uid) FROM ingested_uids WHERE msg_uid IN ({placeholders})",
+                cleaned,
+            ).fetchone()[0]
+        )
+        return found < len(set(cleaned))
+
+    def _record_ingested_uids(
+        self,
+        leaf_idx: int,
+        session_id: str,
+        row_uids: Sequence[tuple[str, int]],
+    ) -> None:
+        if not row_uids:
+            return
+        self._conn.executemany(
+            "INSERT OR IGNORE INTO ingested_uids(msg_uid, leaf_idx, session_id, msg_id) VALUES (?, ?, ?, ?)",
+            [(uid, int(leaf_idx), session_id, int(mid)) for uid, mid in row_uids if uid],
+        )
 
     # -- Live ingestion & identical deterministic replay ----------------------
 
@@ -722,8 +862,9 @@ class AuraStore:
     ) -> Optional[TreeNode]:
         """Deterministically ingest one logical user turn as the next ``(0, N)`` leaf.
 
-        Idempotent on ``(session_id, hi_msg_id)`` when ``skip_cursor_check`` is False:
-        live ``on_turn_complete`` and historical ``replay`` call this exact method.
+        Idempotent on Hermes's stable ``message_uid`` (surviving compaction copies,
+        rotations, and ``/branch``) and ``(session_id, hi_msg_id)`` cursor when
+        ``skip_cursor_check`` is False.
         """
         if not rows:
             return None
@@ -734,13 +875,68 @@ class AuraStore:
             node_max_bytes=cfg.node_max_bytes,
             anchor_budget=cfg.anchor_budget,
         )
+        if proj.lo_msg_id == 0 and proj.hi_msg_id == 0 and not proj.segments:
+            return None
+        uid_list = [u for u, _ in proj.row_uids]
         with self._lock:
+            # 1. Logical Hermes message_uid deduplication (immune to physical row-id churn on compaction / branch)
+            if proj.anchor_uid:
+                by_uid = self._conn.execute(
+                    "SELECT idx, hi_msg_id, session_id, lo_msg_id FROM nodes WHERE level = 0 AND anchor_uid = ?",
+                    (proj.anchor_uid,),
+                ).fetchone()
+                if by_uid is not None:
+                    existing_idx = int(by_uid[0])
+                    existing_hi = int(by_uid[1])
+                    existing_sid = str(by_uid[2])
+                    existing_lo = int(by_uid[3])
+                    has_new_uids = self._has_unseen_uids(uid_list)
+                    # Compaction tail copy or /branch copy: all message_uids already ingested -> no duplicate leaf
+                    if not has_new_uids or existing_sid != proj.session_id:
+                        if proj.hi_msg_id > 0:
+                            self._set_session_cursor(session_id, proj.hi_msg_id, proj.ts_end)
+                        if commit:
+                            self._conn.commit()
+                        return None
+                    # Same session with genuinely new message_uids (mid-turn compaction continuation): refresh in place
+                    updated = TreeNode(
+                        level=0,
+                        idx=existing_idx,
+                        lo_leaf=existing_idx,
+                        hi_leaf=existing_idx,
+                        session_id=proj.session_id,
+                        lo_msg_id=existing_lo if existing_lo > 0 else proj.lo_msg_id,
+                        hi_msg_id=max(existing_hi, proj.hi_msg_id),
+                        ts_start=proj.ts_start,
+                        ts_end=proj.ts_end,
+                        digest=proj.digest,
+                        anchor_index=proj.anchor_index,
+                        reduced_summary=None,
+                        reduced_source=None,
+                        reduce_due=False,
+                    )
+                    self._upsert_node(updated, anchor_uid=proj.anchor_uid)
+                    self._replace_segments(existing_idx, proj.session_id, proj.segments)
+                    self._record_ingested_uids(existing_idx, proj.session_id, proj.row_uids)
+                    self._refresh_ancestors(existing_idx)
+                    if proj.hi_msg_id > 0:
+                        self._set_session_cursor(session_id, proj.hi_msg_id, proj.ts_end)
+                    if commit:
+                        self._conn.commit()
+                    return updated
+            elif uid_list and not self._has_unseen_uids(uid_list):
+                if proj.hi_msg_id > 0:
+                    self._set_session_cursor(session_id, proj.hi_msg_id, proj.ts_end)
+                if commit:
+                    self._conn.commit()
+                return None
+
             if not skip_cursor_check and proj.hi_msg_id > 0:
                 cursor = self.get_session_cursor(session_id)
                 if proj.hi_msg_id <= cursor:
                     return None
 
-            # Upsert in-place if this turn's opening (session_id, lo_msg_id) was already ingested mid-turn
+            # 2. Physical (session_id, lo_msg_id) in-place refresh (covers mid-turn rows without message_uid or v2 leaves)
             if proj.lo_msg_id > 0:
                 existing_row = self._conn.execute(
                     "SELECT idx, hi_msg_id FROM nodes WHERE level = 0 AND session_id = ? AND lo_msg_id = ?",
@@ -766,8 +962,9 @@ class AuraStore:
                         reduced_source=None,
                         reduce_due=False,
                     )
-                    self._upsert_node(updated)
+                    self._upsert_node(updated, anchor_uid=proj.anchor_uid)
                     self._replace_segments(existing_idx, proj.session_id, proj.segments)
+                    self._record_ingested_uids(existing_idx, proj.session_id, proj.row_uids)
                     self._refresh_ancestors(existing_idx)
                     if proj.hi_msg_id > 0:
                         self._set_session_cursor(session_id, proj.hi_msg_id, proj.ts_end)
@@ -792,8 +989,9 @@ class AuraStore:
                 reduced_source=None,
                 reduce_due=False,
             )
-            self._upsert_node(node)
+            self._upsert_node(node, anchor_uid=proj.anchor_uid)
             self._insert_segments(leaf_idx, proj.session_id, proj.segments)
+            self._record_ingested_uids(leaf_idx, proj.session_id, proj.row_uids)
             self._set_meta("leaf_count", str(leaf_idx + 1))
 
             parts = self.get_frontier_parts()
@@ -1367,23 +1565,59 @@ class AuraStore:
                 limit=120,
                 tool_preview_chars=tool_preview_chars,
             )
+            if page is None:
+                # If compaction replaced lo_msg_id with an active clone, follow Hermes's resolve_active_row_id
+                resolver = getattr(msgs_repo, "resolve_active_row_id", None)
+                if callable(resolver):
+                    active_id = resolver(session_id, lo_msg_id)
+                    if active_id is not None and int(active_id) != lo_msg_id:
+                        page = msgs_repo.read_prompt_page(
+                            session_id,
+                            int(active_id),
+                            limit=120,
+                            tool_preview_chars=tool_preview_chars,
+                        )
             if page is not None:
                 raw_rows = getattr(page, "messages", None)
                 if raw_rows is None:
                     raw_rows = getattr(page, "rows", None)
                 if raw_rows:
+                    # read_prompt_page returns rows in display order starting at the turn's opening prompt.
+                    # Never bound by physical `r.id <= hi_msg_id` (compaction re-issues higher IDs for
+                    # carried tail copies at the same display_order); stop at the next human user turn.
+                    prompt_ids = self._collect_timeline_prompt_ids(msgs_repo, session_id)
                     out = list(raw_rows)
-                    if hi_msg_id > 0:
-                        bounded = [r for r in out if int(getattr(r, "id", 0) or 0) <= hi_msg_id]
-                        if bounded:
-                            return bounded
-                    return out
-            # Fallback for compaction-archived turns: read_around covers EVERY visibility
+                    turn_slice: list[Any] = [out[0]]
+                    for r in out[1:]:
+                        if _is_compaction_summary_row(r) or _is_model_only_or_hidden(r):
+                            continue
+                        rid = int(getattr(r, "id", 0) or 0)
+                        role = str(getattr(r, "role", "") or "").strip().lower()
+                        is_next_turn = (
+                            (rid in prompt_ids)
+                            if prompt_ids is not None
+                            else (
+                                role == "user"
+                                and str(getattr(r, "display_kind", "") or "").strip().lower()
+                                not in _NON_HUMAN_USER_DISPLAY_KINDS
+                            )
+                        )
+                        if is_next_turn:
+                            break
+                        if role == "user":
+                            continue
+                        turn_slice.append(r)
+                    return turn_slice
+            # Fallback for compaction-archived/rewound turns: read_around returns AnchoredWindow.window
             read_around = getattr(msgs_repo, "read_around", None)
             if callable(read_around):
                 span_est = max(12, min(80, (hi_msg_id - lo_msg_id + 1) if hi_msg_id >= lo_msg_id else 20))
                 win = read_around(session_id, lo_msg_id, window=span_est)
-                win_rows = getattr(win, "messages", None) or getattr(win, "rows", None)
+                win_rows = (
+                    getattr(win, "window", None)
+                    or getattr(win, "messages", None)
+                    or getattr(win, "rows", None)
+                )
                 if win_rows:
                     upper = hi_msg_id if hi_msg_id >= lo_msg_id else lo_msg_id + span_est
                     bounded = [r for r in win_rows if lo_msg_id <= int(getattr(r, "id", 0) or 0) <= upper]
@@ -1401,6 +1635,12 @@ class AuraStore:
             if msgs_repo is None:
                 return None
             row = msgs_repo.read_display_message(session_id, msg_id, include_lineage=True)
+            if row is None:
+                resolver = getattr(msgs_repo, "resolve_active_row_id", None)
+                if callable(resolver):
+                    active_id = resolver(session_id, msg_id)
+                    if active_id is not None and int(active_id) != msg_id:
+                        row = msgs_repo.read_display_message(session_id, int(active_id), include_lineage=True)
             if row is not None:
                 return clean_text(getattr(row, "content", ""))
         except Exception as exc:
@@ -1832,37 +2072,65 @@ class AuraStore:
     ) -> int:
         """Single canonical idempotent turn ingestion across ContextEngine, MemoryProvider, and pre-compress.
 
-        Prefers public ``persistence.messages``; falls back cleanly to OpenAI ``messages``
-        with deterministic cursor idempotency (handling repeated user prompts like ``"boop"``
-        while skipping synthetic review prompts).
+        When Hermes's public ``persistence`` handle is present, ``persistence.messages`` is
+        the single authoritative source of truth (using Hermes's own ``read_session_timeline``
+        turn policy + ``message_uid`` identity). The in-memory fallback runs ONLY when
+        ``persistence is None``.
         """
         if not session_id:
             return 0
-        ingested = self.catch_up_session(persistence, session_id) if persistence is not None else 0
-        if ingested > 0 or not messages:
-            return ingested
+        if persistence is not None:
+            return self.catch_up_session(persistence, session_id)
+        if not messages:
+            return 0
+        ingested = 0
         cursor = self.get_session_cursor(session_id)
-        for turn_rows in split_openai_turns(messages):
-            first_user = next(
-                (str(m.get("content") or "") for m in turn_rows if str(m.get("role") or "").lower() == "user"),
-                "",
-            )
-            if first_user.lstrip().startswith(_REVIEW_PROMPT_PREFIX):
-                continue
+        for turn_rows in group_message_turns(messages):
+            uids = [
+                str(u).strip()
+                for r in turn_rows
+                if isinstance((u := r.get("message_uid")), str) and u.strip()
+            ]
             hi_id = max(int(r.get("id", 0) or 0) for r in turn_rows)
-            if hi_id <= cursor:
+            if not uids and hi_id <= cursor:
                 continue
             if self.ingest_turn(session_id, turn_rows) is not None:
                 ingested += 1
                 cursor = max(cursor, hi_id)
         return ingested
 
+    def _collect_timeline_prompt_ids(self, msgs_repo: Any, session_id: str) -> Optional[set[int]]:
+        """Collect Hermes's authoritative human-prompt row IDs via public ``read_session_timeline``."""
+        read_timeline = getattr(msgs_repo, "read_session_timeline", None)
+        if not callable(read_timeline):
+            return None
+        prompt_ids: set[int] = set()
+        after_id = 0
+        for _ in range(100):
+            try:
+                tl = read_timeline(session_id, limit=500, after_row_id=after_id)
+            except Exception as exc:
+                logger.debug("Aura read_session_timeline failed for %s: %s", session_id, exc)
+                return None
+            entries = getattr(tl, "entries", ()) or ()
+            for entry in entries:
+                rid = int(getattr(entry, "row_id", 0) or 0)
+                if rid > 0:
+                    prompt_ids.add(rid)
+            has_more = bool(getattr(tl, "has_more", False))
+            next_cursor = getattr(tl, "next_cursor", None)
+            if not has_more or not next_cursor or int(next_cursor) == after_id:
+                break
+            after_id = int(next_cursor)
+        return prompt_ids
+
     def catch_up_session(self, persistence: Any, session_id: str) -> int:
         """Ingest any newly committed turns of ``session_id`` via public ``persistence.messages``.
 
-        Uses a single chronological ``read_transcript(DISPLAY)`` pass when available
-        (O(1) query per session instead of O(turns) ``read_prompt_page`` scans),
-        falling back cleanly to ``read_session_timeline`` + ``read_prompt_page``.
+        Uses Hermes's authoritative ``read_session_timeline()`` (human-turn boundaries
+        enforced by ``session_rules.turns``) combined with one ``read_transcript(DISPLAY)``
+        pass (O(1) queries per session) and logical ``message_uid`` deduplication.
+        Falls back cleanly to timeline + ``read_prompt_page`` for lightweight repository fakes.
         """
         if persistence is None or not session_id:
             return 0
@@ -1871,9 +2139,10 @@ class AuraStore:
             return 0
         cursor = self.get_session_cursor(session_id)
 
-        # Fast single-pass path over Hermes's public TranscriptRead(view=DISPLAY)
+        # Fast O(1)-query path: Hermes timeline prompt anchors + single TranscriptRead(DISPLAY) pass
         read_transcript = getattr(msgs_repo, "read_transcript", None)
         if callable(read_transcript):
+            prompt_ids = self._collect_timeline_prompt_ids(msgs_repo, session_id)
             try:
                 from persistence.conversation.messages import TranscriptRead, TranscriptView
 
@@ -1887,32 +2156,56 @@ class AuraStore:
                 logger.debug("Aura read_transcript failed for %s (%s); trying timeline path", session_id, exc)
                 all_rows = None
             if all_rows is not None:
-                # Group chronologically by human user turn (excluding synthetic compaction carriers)
                 turns: list[list[Any]] = []
                 current: list[Any] = []
                 for row in all_rows:
-                    if getattr(row, "compressed_summary", False):
+                    if _is_compaction_summary_row(row) or _is_model_only_or_hidden(row):
                         continue
+                    rid = int(getattr(row, "id", 0) or 0)
                     role = str(getattr(row, "role", "") or "").strip().lower()
                     if role == "system":
                         continue
-                    if role == "user":
+                    is_human_anchor = (
+                        (rid in prompt_ids)
+                        if prompt_ids is not None
+                        else (
+                            role == "user"
+                            and str(getattr(row, "display_kind", "") or "").strip().lower()
+                            not in _NON_HUMAN_USER_DISPLAY_KINDS
+                        )
+                    )
+                    if is_human_anchor:
                         if current:
                             turns.append(current)
                         current = [row]
+                    elif role == "user":
+                        # Non-human/synthetic user row excluded by Hermes timeline: never split or pollute turns
+                        continue
                     elif current:
                         current.append(row)
                 if current:
                     turns.append(current)
                 ingested = 0
+                cursor_advanced = False
                 with self._lock:
                     for turn_rows in turns:
                         hi_id = max(int(getattr(r, "id", 0) or 0) for r in turn_rows)
                         if hi_id <= cursor:
                             continue
+                        uids = [
+                            str(u).strip()
+                            for r in turn_rows
+                            if isinstance((u := getattr(r, "message_uid", None)), str) and u.strip()
+                        ]
+                        if uids and not self._has_unseen_uids(uids):
+                            # Carried compaction tail or /branch copy: already indexed under its message_uid
+                            last_ts = max(float(getattr(r, "timestamp", 0.0) or 0.0) for r in turn_rows)
+                            self._set_session_cursor(session_id, hi_id, last_ts)
+                            cursor_advanced = True
+                            continue
                         if self.ingest_turn(session_id, turn_rows, commit=False) is not None:
                             ingested += 1
-                    if ingested > 0:
+                    if ingested > 0 or cursor_advanced:
                         self._conn.commit()
                 return ingested
 
@@ -1957,6 +2250,7 @@ class AuraStore:
         *,
         include_hidden: bool = False,
         dry_run: bool = False,
+        exclude_session_ids: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Deterministically replay all interactive sessions from ``persistence`` chronologically."""
         if persistence is None:
@@ -1965,6 +2259,7 @@ class AuraStore:
         msgs_repo = getattr(persistence, "messages", None)
         if sessions_repo is None or msgs_repo is None:
             return {"ok": False, "error": "persistence missing sessions/messages repositories"}
+        excluded = {str(s) for s in exclude_session_ids if s}
 
         # Enumerate sessions via public search_sessions (most recent first -> sort oldest first for replay)
         try:
@@ -1988,7 +2283,7 @@ class AuraStore:
         turns_skipped = 0
 
         for sid, source, _started in ordered:
-            if not sid:
+            if not sid or sid in excluded:
                 continue
             if not include_hidden and source in _HIDDEN_SESSION_SOURCES:
                 continue

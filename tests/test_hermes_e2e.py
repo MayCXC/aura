@@ -235,3 +235,215 @@ def test_real_hermes_dashboard_config_and_memory_manager_contracts(
         assert warn_records == [], f"Unexpected manifest warnings: {warn_records}"
     finally:
         root_log.removeHandler(cap)
+
+    # 6. Real Hermes ContextVar isolation (delegated child, detached fork, cron execution)
+    from agent.delegation_context import delegated_child_context
+    from agent.turn_facade import bind_detached_fork_origin
+    from cron.execution_identity import enter_cron_execution, exit_cron_execution
+    from aura.provider import AuraMemoryProvider
+    from aura.store import is_non_primary_turn
+
+    iso_home = tmp_path / "iso_home"
+    iso_home.mkdir()
+    assert is_non_primary_turn("primary") is False
+
+    iso_eng = AuraContextEngine(hermes_home=iso_home)
+    iso_eng.on_session_start("sess-live", hermes_home=str(iso_home))
+    iso_mp = AuraMemoryProvider()
+    iso_mp.initialize("sess-live", hermes_home=str(iso_home), resumed=False)
+
+    sample = [{"role": "user", "content": "Ephemeral turn"}, {"role": "assistant", "content": "Ephemeral reply"}]
+
+    with delegated_child_context():
+        assert is_non_primary_turn("primary") is True
+        iso_eng.on_turn_complete(sample)
+        iso_mp.sync_turn("Ephemeral turn", "Ephemeral reply", session_id="sess-live", messages=sample)
+
+    with bind_detached_fork_origin("background_review"):
+        assert is_non_primary_turn("primary") is True
+        iso_eng.on_turn_complete(sample)
+        iso_mp.sync_turn("Ephemeral turn", "Ephemeral reply", session_id="sess-live", messages=sample)
+
+    tok = enter_cron_execution({"id": "job-1", "name": "daily"}, "exec-1", {"source": "builtin"})
+    try:
+        assert is_non_primary_turn("primary") is True
+        iso_eng.on_turn_complete(sample)
+        iso_mp.sync_turn("Ephemeral turn", "Ephemeral reply", session_id="sess-live", messages=sample)
+    finally:
+        exit_cron_execution(tok)
+
+    assert is_non_primary_turn("primary") is False
+    iso_st = AuraStore(hermes_home=iso_home)
+    assert iso_st.leaf_count == 0
+    iso_st.close()
+    iso_mp.shutdown()
+
+
+def test_real_hermes_persistence_compaction_timeline_uid_and_branch_e2e(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end against real Hermes SQLite persistence (state.db):
+
+    Verifies that AuraContextEngine.compress() output satisfies Hermes's real
+    MessageRepository.compact() contract (_compressed_summary, _compaction_tail,
+    _db_persisted strip, timestamp anchor, data_use, model_only bridges), leaves
+    Hermes's read_session_timeline() clean, creates ZERO duplicate leaves across
+    in-place compaction or /branch, refreshes mid-turn continuations in place,
+    resolves exact hi_leaf via message_uid, inherits state on old_session_id,
+    and resolves aura_zoom via resolve_active_row_id / AnchoredWindow.window.
+    """
+    try:
+        from persistence_assembly import open_persistence, profile_scope
+        from persistence.conversation.messages import ConversationRequest, NewMessage
+        from persistence.conversation.sessions import NewSession
+        from persistence.core.identity import SessionId
+    except ImportError:
+        pytest.skip("hermes-agent not on PYTHONPATH")
+
+    from aura.engine import AuraContextEngine
+    from aura.provider import AuraMemoryProvider
+    from aura.store import AuraStore
+
+    real_home = tmp_path / "real_state_home"
+    real_home.mkdir()
+    persistence = open_persistence(profile_scope(home=real_home))
+    try:
+        sid = SessionId("sess-real-1")
+        persistence.sessions.create(NewSession(session_id=sid, source="cli", model="gemini-4-neon"))
+
+        # Append 6 turns (including a synthetic notification user row that Hermes timeline filters out)
+        raw_msgs = [
+            {"role": "user", "content": "Turn 0: inspect src/alpha.py", "timestamp": 1700000001.0},
+            {"role": "assistant", "content": "Inspected src/alpha.py", "timestamp": 1700000002.0},
+            {"role": "user", "content": "[IMPORTANT: Background process completed]", "timestamp": 1700000002.5},
+            {"role": "user", "content": "Turn 1: fix src/beta.py", "timestamp": 1700000003.0},
+            {"role": "assistant", "content": "Fixed src/beta.py", "timestamp": 1700000004.0},
+            {"role": "user", "content": "Turn 2: boop", "timestamp": 1700000005.0},
+            {"role": "assistant", "content": "Boop 1 handled", "timestamp": 1700000006.0},
+            {"role": "user", "content": "Turn 3: test src/gamma.py", "timestamp": 1700000007.0},
+            {"role": "assistant", "content": "Tested src/gamma.py", "timestamp": 1700000008.0},
+            {"role": "user", "content": "Turn 4: boop", "timestamp": 1700000009.0},
+            {"role": "assistant", "content": "Boop 2 handled", "timestamp": 1700000010.0},
+            {"role": "user", "content": "Turn 5: mid-turn start on src/delta.py", "timestamp": 1700000011.0},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"src/delta.py"}'}}],
+                "timestamp": 1700000012.0,
+            },
+            {"role": "tool", "tool_call_id": "call_1", "tool_name": "read_file", "content": "delta body", "data_use": ["internal_only"], "timestamp": 1700000013.0},
+        ]
+        persistence.messages.append_batch(sid, [NewMessage.from_live(m) for m in raw_msgs])
+
+        # Load real Hermes conversation dicts (with _db_persisted, message_uid, _row_id)
+        live_msgs = [
+            m.as_openai_message()
+            for m in persistence.messages.read_conversation(sid, ConversationRequest(include_row_ids=True))
+        ]
+        assert all(m.get("_db_persisted") is True for m in live_msgs)
+        assert all(isinstance(m.get("message_uid"), str) and m["message_uid"] for m in live_msgs)
+
+        # Initialize Aura dual-slot on this session (S = 0)
+        mp = AuraMemoryProvider()
+        mp.initialize(str(sid), hermes_home=str(real_home), resumed=False)
+        eng = AuraContextEngine(context_length=200_000, hermes_home=real_home)
+        eng.protect_first_n = 0
+        eng.protect_last_n = 4
+        eng.bind_session_state(session_db=None, session_id=str(sid), persistence=persistence)
+        eng.on_session_start(str(sid), hermes_home=str(real_home), context_length=200_000)
+
+        # Ingest live turns via authoritative timeline + read_transcript(DISPLAY)
+        eng.on_turn_complete(live_msgs, usage={"prompt_tokens": 1000, "completion_tokens": 100})
+        st = AuraStore(hermes_home=real_home)
+        # Exactly 6 human turns indexed (the [IMPORTANT: Background process ...] synthetic user row was excluded!)
+        assert st.leaf_count == 6
+
+        # Run AuraContextEngine.compress() on live Hermes dicts
+        compacted = eng.compress(live_msgs, current_tokens=160_000)
+        # Verify Hermes compaction contract on returned list:
+        assert all("_db_persisted" not in m for m in compacted)
+        summary_rows = [m for m in compacted if m.get("_compressed_summary") is True]
+        assert len(summary_rows) == 1
+        assert summary_rows[0]["timestamp"] <= 1700000013.0
+        assert "leaves 0..3" in summary_rows[0]["content"]  # exact message_uid boundary before Turn 4 (leaf 4) & Turn 5 (leaf 5)
+        tail_tagged = [m for m in compacted if m.get("_compaction_tail") is True]
+        assert len(tail_tagged) == 4
+        bridge_rows = [m for m in compacted if isinstance(m.get("display_metadata"), dict) and m["display_metadata"].get("model_only")]
+        for br in bridge_rows:
+            assert br["role"] == "assistant"
+
+        # Commit compacted list into REAL Hermes state.db via MessageRepository.compact()
+        tail_count = sum(1 for m in compacted if m.pop("_compaction_tail", None))
+        persistence.messages.compact(
+            sid,
+            [NewMessage.from_live(m) for m in compacted],
+            carried_tail_count=tail_count,
+        )
+
+        # Hermes's OWN read_session_timeline MUST NOT include Aura's compaction banner or model_only bridges!
+        tl_after = persistence.messages.read_session_timeline(sid, limit=100)
+        previews = [e.preview for e in tl_after.entries]
+        assert len(previews) == 6, f"Expected 6 real human prompts in timeline, got: {previews}"
+        assert not any("CONTEXT COMPACTION" in p for p in previews)
+        assert not any("Aura memory frontier loaded" in p for p in previews)
+
+        # Re-running catch_up_session AFTER in-place compaction MUST create ZERO duplicate leaves!
+        ingested_after_compact = st.catch_up_session(persistence, str(sid))
+        assert ingested_after_compact == 0
+        assert st.leaf_count == 6
+
+        # Mid-turn continuation AFTER compaction: append final assistant reply to Turn 5
+        persistence.messages.append_batch(
+            sid,
+            [NewMessage.from_live({"role": "assistant", "content": "Finished src/delta.py completely!", "timestamp": 1700000014.0})],
+        )
+        refreshed = st.catch_up_session(persistence, str(sid))
+        assert refreshed == 1
+        assert st.leaf_count == 6  # updated leaf 5 IN PLACE, ZERO duplicate leaf 6!
+        leaf5 = st.get_node(0, 5)
+        assert leaf5 is not None and "Finished src/delta.py completely!" in leaf5.digest
+
+        # aura_zoom(0, 0) and aura_zoom(0, 4) after compaction both resolve raw rows from real persistence!
+        z0 = st.zoom(0, 0, persistence=persistence)
+        assert z0["ok"] is True and z0["mode"] == "preview" and "src/alpha.py" in z0["trajectory"]
+        z4 = st.zoom(0, 4, persistence=persistence)
+        assert z4["ok"] is True and z4["mode"] == "preview" and "Boop 2 handled" in z4["trajectory"]
+        # Fetching a compaction-superseded pre-compaction msg_id via zoom(0, 4, msg_id=old_reply_id) follows resolve_active_row_id!
+        leaf4 = st.get_node(0, 4)
+        assert leaf4 is not None
+        z4_msg = st.zoom(0, 4, persistence=persistence, msg_id=leaf4.hi_msg_id)
+        assert z4_msg["ok"] is True and z4_msg["mode"] == "full" and "Boop 2 handled" in z4_msg["content"]
+
+        # /branch copy: child session gets copied rows with parent's message_uids + 1 genuinely new turn
+        child_sid = SessionId("sess-real-branch")
+        persistence.sessions.create(
+            NewSession(session_id=child_sid, source="cli", model="gemini-4-neon", parent_session_id=sid)
+        )
+        parent_live = [
+            m.as_openai_message()
+            for m in persistence.messages.read_conversation(sid, ConversationRequest(include_row_ids=False))
+        ]
+        # Strip _db_persisted / _row_id just like branch copy while preserving message_uid
+        branch_rows = [{k: v for k, v in m.items() if k not in {"_db_persisted", "_row_id", "_db_row_snapshot"}} for m in parent_live]
+        branch_rows.extend([
+            {"role": "user", "content": "Turn 6 on branch: verify src/epsilon.py", "timestamp": 1700000020.0},
+            {"role": "assistant", "content": "Verified src/epsilon.py on branch", "timestamp": 1700000021.0},
+        ])
+        persistence.messages.append_batch(child_sid, [NewMessage.from_live(m) for m in branch_rows])
+
+        # Single-slot engine.on_session_start with Hermes's old_session_id kwarg inherits parent session state
+        eng_rot = AuraContextEngine(context_length=200_000, hermes_home=real_home)
+        eng_rot.on_session_start(str(child_sid), boundary_reason="compression", old_session_id=str(sid), hermes_home=str(real_home))
+        assert st.get_session_state(str(child_sid)) == st.get_session_state(str(sid))
+
+        # Catching up child_sid MUST ingest ONLY the 1 new turn (zero duplicates of copied parent turns!)
+        branch_ingested = st.catch_up_session(persistence, str(child_sid))
+        assert branch_ingested == 1
+        assert st.leaf_count == 7
+        leaf6 = st.get_node(0, 6)
+        assert leaf6 is not None and "src/epsilon.py" in leaf6.digest
+
+        st.close()
+        mp.shutdown()
+    finally:
+        persistence.close()
