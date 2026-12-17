@@ -195,6 +195,11 @@ class AuraContextEngine(ContextEngine):
         self.last_completion_tokens = 0
         self.last_total_tokens = 0
         self.compression_count = 0
+        if self._session_id:
+            try:
+                self._get_store().clear_session_state(self._session_id)
+            except Exception as exc:
+                logger.debug("Aura on_session_reset state clear skipped: %s", exc)
 
     def on_session_end(self, session_id: str = "", messages: Optional[list[dict[str, Any]]] = None) -> None:
         try:

@@ -692,3 +692,55 @@ def test_level_triggered_drain_backoff_and_compaction_foveation(tmp_path: Path) 
     p1.shutdown()
     p2.shutdown()
     engine.on_session_end("sess-3")
+
+
+def test_session_lifecycle_switch_branch_reset_undo_and_atomic_eviction(tmp_path: Path) -> None:
+    home = tmp_path / "hermes_home"
+    home.mkdir()
+
+    # Seed 2 prior turns
+    st = AuraStore(hermes_home=home)
+    for i in range(2):
+        st.ingest_turn("old", [FakeRow(id=i + 1, session_id="old", role="user", content=f"Seed turn {i}")])
+    st.close()
+
+    # 1. Start parent session -> snapshots [0..1]
+    mp = AuraMemoryProvider()
+    mp.initialize("sess-parent", hermes_home=str(home), resumed=False)
+    parent_snap = mp.system_prompt_block()
+    assert mp._session_start_leaf == 2
+    assert "Seed turn 0" in parent_snap
+
+    # Add a turn inside sess-parent
+    st = AuraStore(hermes_home=home)
+    st.ingest_turn("sess-parent", [FakeRow(id=10, session_id="sess-parent", role="user", content="Parent turn X")])
+    st.close()
+
+    # 2. /branch (parent_session_id -> child, reset=False): child MUST inherit parent's exact (start_leaf, snapshot)
+    mp.on_session_switch("sess-branch", parent_session_id="sess-parent", reset=False)
+    assert mp._session_start_leaf == 2
+    assert mp.system_prompt_block() == parent_snap
+
+    # 3. /undo (rewound=True on sess-parent): keeps original byte-identical snapshot
+    mp.on_session_switch("sess-parent", rewound=True, reset=False)
+    assert mp._session_start_leaf == 2
+    assert mp.system_prompt_block() == parent_snap
+
+    # 4. /reset on SAME session_id (reset=True): clears stale snapshot so Parent turn X now appears in [0..S)!
+    mp.on_session_switch("sess-parent", reset=True)
+    assert mp._session_start_leaf == 3
+    assert "Parent turn X" in mp.system_prompt_block()
+    assert mp.system_prompt_block() != parent_snap
+
+    # 5. Atomic coupled LRU eviction: no orphan session_start_leaf left behind
+    st = AuraStore(hermes_home=home)
+    st.set_session_state("ev-1", 1, "snap1", overwrite=True, max_retained=2)
+    st.set_session_state("ev-2", 2, "snap2", overwrite=True, max_retained=2)
+    st.set_session_state("ev-3", 3, "snap3", overwrite=True, max_retained=2)
+    assert st.get_session_state("ev-1") is None
+    assert st.get_session_start_leaf("ev-1") is None
+    assert st.get_session_snapshot("ev-1") is None
+    assert st.get_session_state("ev-2") == {"start_leaf": 2, "snapshot": "snap2"}
+    assert st.get_session_state("ev-3") == {"start_leaf": 3, "snapshot": "snap3"}
+    st.close()
+    mp.shutdown()

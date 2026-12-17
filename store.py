@@ -404,53 +404,63 @@ class AuraStore:
             (session_id, int(last_row_id), float(ts), time.time()),
         )
 
-    def set_session_start_leaf(self, session_id: str, start_leaf: int, *, overwrite: bool = False) -> None:
-        """Record the disjoint ``S`` boundary for ``session_id`` so ``compress()`` never duplicates ``[0..S)``."""
-        if not session_id:
-            return
-        with self._lock:
-            key = f"session_start_leaf:{session_id}"
-            if not overwrite and self._get_meta(key, ""):
-                return
-            self._set_meta(key, str(max(0, int(start_leaf))))
-            self._conn.commit()
-
-    def get_session_start_leaf(self, session_id: str) -> Optional[int]:
-        """Return the ``[0..S)`` session-start boundary snapshotted into ``system_prompt_block()``, or None."""
+    def get_session_state(self, session_id: str) -> Optional[dict[str, Any]]:
+        """Return atomic per-session cache state ``{"start_leaf": int, "snapshot": str}``, or None."""
         if not session_id:
             return None
         with self._lock:
-            raw = self._get_meta(f"session_start_leaf:{session_id}", "")
-            if not raw:
-                return None
-            try:
-                return int(raw)
-            except ValueError:
-                return None
-
-    def get_session_snapshot(self, session_id: str) -> Optional[str]:
-        """Return the persisted byte-stable ``[0..S)`` frontier snapshot for ``session_id``, if any."""
-        if not session_id:
-            return None
-        with self._lock:
-            row = self._conn.execute(
+            raw = self._get_meta(f"session_state:{session_id}", "")
+            if raw:
+                try:
+                    obj = json.loads(raw)
+                    if isinstance(obj, dict) and "start_leaf" in obj:
+                        return {
+                            "start_leaf": int(obj["start_leaf"]),
+                            "snapshot": str(obj.get("snapshot", "")) if obj.get("snapshot") is not None else None,
+                        }
+                except Exception:
+                    pass
+            # Backward-compatible read for pre-atomic keys
+            legacy_start = self._get_meta(f"session_start_leaf:{session_id}", "")
+            legacy_snap_row = self._conn.execute(
                 "SELECT value FROM meta WHERE key = ?",
                 (f"session_snapshot:{session_id}",),
             ).fetchone()
-            return str(row[0]) if row is not None else None
+            if legacy_start or legacy_snap_row is not None:
+                try:
+                    sl = int(legacy_start) if legacy_start else 0
+                except ValueError:
+                    sl = 0
+                return {
+                    "start_leaf": sl,
+                    "snapshot": str(legacy_snap_row[0]) if legacy_snap_row is not None else None,
+                }
+            return None
 
-    def set_session_snapshot(self, session_id: str, snapshot: str, *, max_retained: int = 16) -> None:
-        """Persist the exact ``[0..S)`` frontier snapshot once per session for prefix-cache stability across restarts."""
+    def set_session_state(
+        self,
+        session_id: str,
+        start_leaf: int,
+        snapshot: Optional[str],
+        *,
+        overwrite: bool = False,
+        max_retained: int = 64,
+    ) -> None:
+        """Atomically persist ``(start_leaf, snapshot)`` for ``session_id`` with coupled LRU pruning."""
         if not session_id:
             return
-        key = f"session_snapshot:{session_id}"
+        key = f"session_state:{session_id}"
         with self._lock:
-            exists = self._conn.execute("SELECT 1 FROM meta WHERE key = ?", (key,)).fetchone()
-            if exists is not None:
+            if not overwrite and self.get_session_state(session_id) is not None:
                 return
-            self._set_meta(key, snapshot)
-            # Prune oldest retained snapshots beyond max_retained so meta stays bounded
-            raw_order = self._get_meta("session_snapshot_order", "[]")
+            payload = {"start_leaf": max(0, int(start_leaf)), "snapshot": snapshot}
+            self._set_meta(key, json.dumps(payload, ensure_ascii=False))
+            # Clean up any legacy split keys for this session_id
+            self._conn.execute("DELETE FROM meta WHERE key IN (?, ?)", (
+                f"session_start_leaf:{session_id}",
+                f"session_snapshot:{session_id}",
+            ))
+            raw_order = self._get_meta("session_state_order", "[]")
             try:
                 order = [str(s) for s in json.loads(raw_order) if isinstance(s, str)]
             except Exception:
@@ -459,9 +469,70 @@ class AuraStore:
             order.append(session_id)
             while len(order) > max(1, int(max_retained)):
                 evict = order.pop(0)
-                self._conn.execute("DELETE FROM meta WHERE key = ?", (f"session_snapshot:{evict}",))
-            self._set_meta("session_snapshot_order", json.dumps(order))
+                self._conn.execute(
+                    "DELETE FROM meta WHERE key IN (?, ?, ?)",
+                    (f"session_state:{evict}", f"session_start_leaf:{evict}", f"session_snapshot:{evict}"),
+                )
+            self._set_meta("session_state_order", json.dumps(order))
             self._conn.commit()
+
+    def clear_session_state(self, session_id: str) -> None:
+        """Delete persisted session boundary/snapshot state (used on explicit ``/reset``)."""
+        if not session_id:
+            return
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM meta WHERE key IN (?, ?, ?)",
+                (f"session_state:{session_id}", f"session_start_leaf:{session_id}", f"session_snapshot:{session_id}"),
+            )
+            raw_order = self._get_meta("session_state_order", "[]")
+            try:
+                order = [str(s) for s in json.loads(raw_order) if isinstance(s, str) and s != session_id]
+                self._set_meta("session_state_order", json.dumps(order))
+            except Exception:
+                pass
+            self._conn.commit()
+
+    def inherit_session_state(self, parent_session_id: str, child_session_id: str) -> Optional[dict[str, Any]]:
+        """Copy ``parent_session_id``'s exact ``(start_leaf, snapshot)`` onto ``child_session_id`` (for /branch & rotated compression)."""
+        if not parent_session_id or not child_session_id or parent_session_id == child_session_id:
+            return self.get_session_state(child_session_id)
+        with self._lock:
+            existing_child = self.get_session_state(child_session_id)
+            if existing_child is not None:
+                return existing_child
+            parent_state = self.get_session_state(parent_session_id)
+            if parent_state is None:
+                return None
+            self.set_session_state(
+                child_session_id,
+                parent_state["start_leaf"],
+                parent_state["snapshot"],
+                overwrite=False,
+            )
+            return parent_state
+
+    def set_session_start_leaf(self, session_id: str, start_leaf: int, *, overwrite: bool = False) -> None:
+        """Record the disjoint ``S`` boundary for ``session_id`` so ``compress()`` never duplicates ``[0..S)``."""
+        if not session_id:
+            return
+        existing = self.get_session_state(session_id)
+        if not overwrite and existing is not None:
+            return
+        snap = existing["snapshot"] if existing is not None else None
+        self.set_session_state(session_id, start_leaf, snap, overwrite=True)
+
+    def get_session_start_leaf(self, session_id: str) -> Optional[int]:
+        """Return the ``[0..S)`` session-start boundary snapshotted into ``system_prompt_block()``, or None."""
+        state = self.get_session_state(session_id)
+        return int(state["start_leaf"]) if state is not None else None
+
+    def get_session_snapshot(self, session_id: str) -> Optional[str]:
+        """Return the persisted byte-stable ``[0..S)`` frontier snapshot for ``session_id``, if any."""
+        state = self.get_session_state(session_id)
+        if state is None:
+            return None
+        return state.get("snapshot")
 
     def highest_leaf_before_msg_id(self, session_id: str, before_msg_id: int) -> Optional[int]:
         """Return the highest ``L0`` leaf index for ``session_id`` whose ``lo_msg_id < before_msg_id``."""
@@ -897,27 +968,31 @@ class AuraStore:
                         s += n.line_bytes()
                 return s
 
-            while _size(parts) > max_bytes:
-                merged_any = False
-                for pos in range(len(parts) - 1):
-                    l1, i1 = parts[pos]
-                    l2, i2 = parts[pos + 1]
-                    if l1 == l2 and (i1 % 2 == 0) and i2 == i1 + 1:
-                        parent = self.ensure_parent_node(l1 + 1, i1 // 2, mark_due=True)
-                        if parent is None:
-                            continue
-                        parts[pos : pos + 2] = [(parent.level, parent.idx)]
-                        merged_any = True
+            cfg = self.config()
+            target = max(2_048, int(max_bytes * cfg.frontier_low_ratio))
+
+            if _size(parts) > max_bytes:
+                while _size(parts) > target:
+                    merged_any = False
+                    for pos in range(len(parts) - 1):
+                        l1, i1 = parts[pos]
+                        l2, i2 = parts[pos + 1]
+                        if l1 == l2 and (i1 % 2 == 0) and i2 == i1 + 1:
+                            parent = self.ensure_parent_node(l1 + 1, i1 // 2, mark_due=True)
+                            if parent is None:
+                                continue
+                            parts[pos : pos + 2] = [(parent.level, parent.idx)]
+                            merged_any = True
+                            break
+                    if not merged_any:
+                        # Try maximal dyadic cover if odd leading leaf prevented lower pairs
+                        dyadic = self._dyadic_cover(lo_leaf, hi_leaf)
+                        if dyadic != parts:
+                            for lvl, idx in dyadic:
+                                if lvl > 0:
+                                    self.ensure_parent_node(lvl, idx, mark_due=True)
+                            parts = dyadic
                         break
-                if not merged_any:
-                    # Try maximal dyadic cover if odd leading leaf prevented lower pairs
-                    dyadic = self._dyadic_cover(lo_leaf, hi_leaf)
-                    if dyadic != parts:
-                        for lvl, idx in dyadic:
-                            if lvl > 0:
-                                self.ensure_parent_node(lvl, idx, mark_due=True)
-                        parts = dyadic
-                    break
 
             self._conn.commit()
             result: list[TreeNode] = []

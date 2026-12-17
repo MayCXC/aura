@@ -130,18 +130,23 @@ class AuraMemoryProvider(MemoryProvider):
                     logger.debug("Aura initial state.db replay skipped: %s", exc)
 
         # Snapshot [0..S) frontier ONCE per session for byte-stable system_prompt_block().
-        # Persisting the snapshot preserves identical prefix bytes across gateway restarts / session resumes.
+        # Coupled (start_leaf, snapshot) preserves identical prefix bytes across restarts/resumes/branches.
         is_primary = self._agent_context not in _NON_PRIMARY_CONTEXTS
-        existing_start = store.get_session_start_leaf(self._session_id) if (self._session_id and is_primary) else None
-        saved_snapshot = store.get_session_snapshot(self._session_id) if (self._session_id and is_primary) else None
+        resumed = kwargs.get("resumed")
+        force_fresh = bool(kwargs.get("_force_fresh", False)) or (resumed is False)
 
-        self._session_start_leaf = existing_start if existing_start is not None else store.leaf_count
-        if self._session_id and is_primary:
-            store.set_session_start_leaf(self._session_id, self._session_start_leaf, overwrite=False)
-
-        if saved_snapshot is not None:
-            self._system_block_snapshot = saved_snapshot
+        existing_state = (
+            None
+            if (force_fresh or not self._session_id or not is_primary)
+            else store.get_session_state(self._session_id)
+        )
+        if existing_state is not None and existing_state.get("snapshot") is not None:
+            self._session_start_leaf = int(existing_state["start_leaf"])
+            self._system_block_snapshot = str(existing_state["snapshot"])
         else:
+            self._session_start_leaf = (
+                int(existing_state["start_leaf"]) if existing_state is not None else store.leaf_count
+            )
             frontier = store.render_frontier(
                 lo_leaf=0,
                 hi_leaf=(self._session_start_leaf - 1) if self._session_start_leaf > 0 else -1,
@@ -149,7 +154,12 @@ class AuraMemoryProvider(MemoryProvider):
             )
             self._system_block_snapshot = f"{_FRONTIER_HEADER}\n\n{frontier}" if frontier else ""
             if self._session_id and is_primary:
-                store.set_session_snapshot(self._session_id, self._system_block_snapshot)
+                store.set_session_state(
+                    self._session_id,
+                    self._session_start_leaf,
+                    self._system_block_snapshot,
+                    overwrite=force_fresh,
+                )
 
         # Level-triggered background catch-up when aux_summary is enabled (never mutates active snapshot)
         if self._agent_context not in _NON_PRIMARY_CONTEXTS:
@@ -176,8 +186,37 @@ class AuraMemoryProvider(MemoryProvider):
         """Return the session-snapshotted ``[0..S)`` frontier (100% cache-stable)."""
         return self._system_block_snapshot
 
-    def on_session_switch(self, session_id: str, **kwargs: Any) -> None:
-        self.initialize(session_id, hermes_home=kwargs.get("hermes_home") or self._hermes_home, **kwargs)
+    def on_session_switch(
+        self,
+        new_session_id: str,
+        *,
+        parent_session_id: str = "",
+        reset: bool = False,
+        rewound: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        """Handle mid-process session transitions (/new, /reset, /resume, /branch, /undo, compression).
+
+        - ``reset=True`` (/new, /reset): discard stale snapshot so the fresh conversation sees all prior turns.
+        - ``parent_session_id`` with ``reset=False`` (/branch, rotated compression): inherit parent's exact
+          ``(start_leaf, snapshot)`` so the child preserves KV prefix-cache parity and disjoint ``[0..S)``.
+        - ``rewound=True`` (/undo) or same-id compression: keep existing ``(start_leaf, snapshot)`` untouched.
+        """
+        home = kwargs.get("hermes_home") or self._hermes_home
+        store = self._open_store(home)
+        is_primary = self._agent_context not in _NON_PRIMARY_CONTEXTS
+        if is_primary and new_session_id:
+            if reset:
+                store.clear_session_state(new_session_id)
+            elif parent_session_id and parent_session_id != new_session_id:
+                store.inherit_session_state(parent_session_id, new_session_id)
+        self.initialize(
+            new_session_id,
+            hermes_home=home,
+            agent_context=kwargs.get("agent_context") or self._agent_context,
+            resumed=(not reset),
+            _force_fresh=bool(reset),
+        )
 
     def on_pre_compress(
         self,
