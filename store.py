@@ -33,8 +33,17 @@ from .extract import (
 logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 4
-_HIDDEN_SESSION_SOURCES = frozenset({"subagent", "kanban", "tool"})
 _NON_HUMAN_USER_DISPLAY_KINDS = frozenset({"hidden", "failed_turn", "content_refused", "async_delegation_complete"})
+
+
+def _hidden_session_sources() -> frozenset[str]:
+    """Non-interactive session sources excluded from primary Aura indexing (via Hermes's public ``INTERNAL_LISTING_SOURCES``)."""
+    try:
+        from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
+
+        return frozenset(str(s).strip().lower() for s in INTERNAL_LISTING_SOURCES) | {"subagent"}
+    except Exception:
+        return frozenset({"subagent", "kanban", "tool", "oneshot"})
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -345,7 +354,7 @@ def is_non_primary_turn(agent_context: str = "primary") -> bool:
             return True
         if fork_origin():
             return True
-        if str(session_source() or "").strip().lower() in _HIDDEN_SESSION_SOURCES:
+        if str(session_source() or "").strip().lower() in _hidden_session_sources():
             return True
     except Exception:
         pass
@@ -2412,10 +2421,11 @@ class AuraStore:
         turns_ingested = 0
         turns_skipped = 0
 
+        hidden_sources = _hidden_session_sources()
         for sid, source, _started in ordered:
             if not sid or sid in excluded:
                 continue
-            if not include_hidden and source in _HIDDEN_SESSION_SOURCES:
+            if not include_hidden and source in hidden_sources:
                 continue
             sessions_scanned += 1
             if dry_run:
