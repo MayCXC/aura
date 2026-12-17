@@ -1,0 +1,52 @@
+name: aura
+version: 0.1.0
+manifest_version: 2
+api_version: 1
+description: Unified binary-tree memory and context engine plugin for Hermes Agent (deterministic VCC indices + UniiChat/OptMem binary tree + Voltropy LCM escalation/scoping + Porter FTS5 over SQLite).
+license: BSD-3-Clause
+homepage: https://github.com/MayCXC/aura
+requires_hermes: ">=0.23.0"
+tags:
+  - memory
+  - context-engine
+  - sqlite
+  - binary-tree
+capabilities:
+  provides_tools:
+    - aura_zoom
+    - aura_recall
+    - aura_nap
+  provides_hooks: []
+  provides_middleware: []
+  requires_env: []
+config_keys:
+  - aura
+config_schema:
+  frontier_high_bytes:
+    type: int
+    default: 32000
+    description: Upper byte ceiling of the leading binary-tree frontier before oldest sibling pairs fold (~8K tokens).
+  frontier_low_ratio:
+    type: float
+    default: 0.5
+    description: Fraction of frontier_high_bytes to fold down to when the frontier exceeds ceiling.
+  node_max_bytes:
+    type: int
+    default: 512
+    description: Maximum UTF-8 byte length for one tree node line (variable-length up to cap).
+  anchor_budget:
+    type: int
+    default: 12
+    description: Maximum exact deterministic anchors (PRs, SHAs, paths, symbols, errors) kept per tree node.
+  aux_summary:
+    type: bool
+    default: false
+    description: Opt-in background semantic pair-merges via Hermes auxiliary task aura_summary (default off; main model uses aura_nap).
+  aux_context_bytes:
+    type: int
+    default: 16000
+    description: Maximum surrounding frontier bytes passed to background aux_summary merges when enabled.
+  tool_preview_chars:
+    type: int
+    default: 300
+    description: Bounded tool-result preview width returned by aura_zoom(0, i) V_ui view before V_full msg_id drill-down.
