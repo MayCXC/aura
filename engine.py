@@ -384,13 +384,15 @@ class AuraContextEngine(ContextEngine):
             return
         try:
             store = self._get_store()
+            cfg = store.config()
             ingested = store.sync_session_turns(
                 self._session_id,
                 persistence=self._persistence,
                 messages=messages,
+                cfg=cfg,
             )
             if ingested > 0:
-                store.fold_frontier(context_length=self.context_length)
+                store.fold_frontier(context_length=self.context_length, cfg=cfg)
             # Level-triggered drain: retries failed reductions or backlog even on non-folding turns
             self._aux.drain(store, limit=4)
         except Exception as exc:

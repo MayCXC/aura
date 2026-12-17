@@ -218,7 +218,7 @@ class AuxSummarizer:
                 applied = store.apply_reduction(node.level, node.idx, one_line(line, max_b), source="aux")
                 return bool(applied.get("ok"))
 
-        # Level 3: deterministic digest/anchor_index remains live (reduce_due stays 1)
+        # Level 3: deterministic digest/anchor_index remains live (reduced_summary stays NULL)
         return False
 
     def _run_one(

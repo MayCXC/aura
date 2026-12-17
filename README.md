@@ -32,6 +32,34 @@ duplication, zero files outside SQLite, zero external Python dependencies).
     with optional zero-cache-cost compaction-boundary foveation for `focus_topic`.
   - `[C..now]` remains verbatim OpenAI `messages[]`.
 
+## Frontier Decay Geometry
+
+Aura's active frontier lives in a normalized SQLite table (`frontier(lo_leaf, hi_leaf, level, idx, line_bytes)`) and forms a **strict binary-tree antichain**: no node is an ancestor or descendant of another, and every historical turn $`0 \dots T - 1`$ is covered by exactly one node $`L_{l, i}`$ spanning $`[i \cdot 2^l,\; (i + 1) \cdot 2^l)`$.
+
+New turns append to `frontier` in $`O(1)`$ time. When the running byte sum exceeds $`H`$ (`frontier_high_bytes`), Aura folds adjacent aligned sibling pairs $`(l, i) + (l, i + 1) \to (l + 1, i/2)`$ (with $`i`$ even) down to $`r H`$ (`frontier_low_ratio`, default $`r = \tfrac{1}{2}`$) using an $`O(F \log F)`$ implicit binary array heap (`heapq`) ordered by descending due score:
+
+```math
+d(l, i) = \frac{T + 1}{2^l} - i = \frac{(T + 1) - i \cdot 2^l}{2^l}
+```
+
+Ties break oldest-first. Both the cross-session frontier (`[0..S)`) and mid-session compaction spans (`[S..C)`, seeded incrementally from existing `frontier` rows) use the same merger.
+
+### Why This Formula
+
+Modeling continuous node span $`s(a)`$ at turn age $`a \in [1, T]`$ under a fixed token budget $`\int_1^T \frac{da}{s(a)} = K`$ and a power-law recall prior $`w(a) \propto a^{-p}`$, minimizing expected temporal resolution bit-loss gives:
+
+```math
+\frac{\partial}{\partial s(a)} \left[ w(a)\log_2 s(a) + \lambda \frac{1}{s(a)} \right] = 0
+\quad\Longrightarrow\quad
+s^{\star}(a) = \frac{\lambda \ln 2}{w(a)} \propto a^p
+```
+
+Three structural properties fix the discrete merge rule uniquely:
+
+- **Scale invariance** ($`p = 1`$): Age $`a`$ and half-span $`2^l`$ both have units of turns, so $`a / 2^l`$ is the unique dimensionless ratio that stays invariant as $`T \to \infty`$ (equal detail per logarithmic decade, bounding $`\max(\mathrm{span}/\mathrm{age}) \le 1`$).
+- **Newest-leaf aging**: Measuring a pair's age from its newest leaf $`(i + 2) \cdot 2^l - 1`$ rather than its oldest yields $`(T - ((i + 2) \cdot 2^l - 1)) / 2^l = d(l, i) - 2`$, preventing wide blocks whose right half is recent from rewriting stable prefix lines early.
+- **Dyadic batch hysteresis** ($`r = \tfrac{1}{2}`$): Growing append-only from $`\tfrac{1}{2} H`$ to $`H`$ keeps the prompt prefix 100% cache-stable between batches while halving node count per fold (matching binary branching $`1/2`$ and keeping amortized prefix-cache misses low under standard prompt-caching pricing).
+
 ## Tools
 
 - `aura_zoom(level, idx, depth?, msg_id?, full?)`: Expands `level > 0` by `depth`
@@ -51,7 +79,7 @@ duplication, zero files outside SQLite, zero external Python dependencies).
 hermes plugins install MayCXC/aura --yes-deps
 hermes config set memory.provider aura
 hermes config set context.engine aura
-hermes aura replay
+hermes aura replay          # catch up state.db (add --rebalance to rebuild frontier from leaves)
 hermes aura status
 ```
 
@@ -80,4 +108,4 @@ Compaction trigger thresholds are read directly from Hermes's standard
 - **Hermes Agent** (`ContextEngine`, `MemoryProvider`, `persistence.messages`, `plugins.plugin_storage.plugin_db`)
 - **VCC** (*View-oriented Conversation Compiler for Agent Trace Analysis*, Zhang & Agrawala, `arXiv:2603.29678`) — progressive-disclosure `V_ui` / `V_full` views, role-tagged retrieval, and immutable pre-lowering coordinates
 - **Voltropy LCM** (*Lossless Context Management*, Ehrlich & Blackman, `papers.voltropy.com/LCM`) — deterministic file/spill propagation (§2.2), Three-Level Convergence Escalation (§2.3), programmatic ID stamping (§2.4), and subtree-scoped recall grouped under frontier nodes (Appendix C.1)
-- **UniiChat** (`VictorTaelin/UniiChat`) & **OptMem** (`VictorTaelin/OptMem`) — binary decay tree, monotonic anti-chain `view.parts` frontier, `zoom`, and `nap`
+- **UniiChat** (`VictorTaelin/UniiChat`) & **OptMem** (`VictorTaelin/OptMem`) — binary decay tree, monotonic anti-chain `view.parts` frontier, due-score heap merge `(T + 1) / 2^l - i`, `zoom`, and `nap`

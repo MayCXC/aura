@@ -66,13 +66,15 @@ def _cmd_replay(args: argparse.Namespace) -> int:
             reader,
             include_hidden=bool(getattr(args, "include_hidden", False)),
             dry_run=bool(getattr(args, "dry_run", False)),
+            rebalance=bool(getattr(args, "rebalance", False)),
         )
         if getattr(args, "json", False):
             print(json.dumps(res, indent=2))
         else:
             mode = "dry-run" if res.get("dry_run") else "replayed"
+            extra = " (rebalanced)" if res.get("rebalanced") else ""
             print(
-                f"Aura {mode}: scanned {res.get('sessions_scanned')} session(s), "
+                f"Aura {mode}{extra}: scanned {res.get('sessions_scanned')} session(s), "
                 f"ingested {res.get('turns_ingested')} turn(s), "
                 f"total leaves={res.get('total_leaves')}, frontier={res.get('frontier_nodes')} nodes."
             )
@@ -153,6 +155,11 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
     p_replay = sub.add_parser("replay", help="Deterministically replay state.db sessions into Aura.")
     p_replay.add_argument("--dry-run", action="store_true", help="Count unseen turns without writing.")
     p_replay.add_argument("--include-hidden", action="store_true", help="Include subagent/kanban/tool sessions.")
+    p_replay.add_argument(
+        "--rebalance",
+        action="store_true",
+        help="Non-destructively rebuild the active frontier from leaves using due-score folding (preserves summaries).",
+    )
     p_replay.set_defaults(func=_cmd_replay)
 
     p_inspect = sub.add_parser("inspect", help="Print the active frontier or zoom a node (L:I).")

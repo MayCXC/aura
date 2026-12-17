@@ -32,6 +32,7 @@ class FakeRow:
     timestamp: float = 1_700_000_000.0
     tool_calls: Any = None
     tool_name: Optional[str] = None
+    message_uid: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -183,7 +184,7 @@ def test_binary_tree_folding_and_file_anchor_propagation(tmp_path: Path) -> None
             store.ingest_turn("sess-1", rows)
 
         folded = store.fold_frontier()
-        assert folded, "Expected frontier over 4KB to fold oldest sibling pairs"
+        assert folded, "Expected frontier over 4KB to fold most-due sibling pairs"
 
         # Frontier invariant: covers [0 .. 31] with zero gaps and zero overlaps
         parts = store.get_frontier_parts()
@@ -320,8 +321,8 @@ def test_reduction_precedence_and_three_level_escalation(tmp_path: Path) -> None
     try:
         for i in range(2):
             store.ingest_turn("s1", [FakeRow(id=i + 1, session_id="s1", role="user", content=f"Task {i} on src/app.py")])
-        parent = store.ensure_parent_node(1, 0, mark_due=True)
-        assert parent is not None and parent.reduce_due is True
+        parent = store.ensure_parent_node(1, 0)
+        assert parent is not None and parent.reduced_summary is None
 
         # Level 1 oversized (>200B) -> Level 2 stricter retry succeeds
         llm = _FakeLlm(["X" * 260, "Completed Tasks 0 and 1 cleanly."])
@@ -495,56 +496,8 @@ def test_dual_slot_registration_and_config_schema_by_path(tmp_path: Path) -> Non
 
 
 # ---------------------------------------------------------------------------
-# 6. Regression tests for v2 migration, hybrid recall, compaction boundary & backoff
+# 6. Regression tests for hybrid recall, compaction boundary & backoff
 # ---------------------------------------------------------------------------
-
-
-def test_v1_to_v2_migration_preserves_summaries_and_fts(tmp_path: Path) -> None:
-    import sqlite3
-
-    db_path = tmp_path / "legacy_v1.db"
-    conn = sqlite3.connect(str(db_path))
-    conn.executescript(
-        """
-        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE session_cursors (
-            session_id TEXT PRIMARY KEY, last_row_id INTEGER NOT NULL DEFAULT 0,
-            last_timestamp REAL NOT NULL DEFAULT 0.0, updated_at REAL NOT NULL DEFAULT 0.0
-        );
-        CREATE TABLE nodes (
-            level INTEGER NOT NULL, idx INTEGER NOT NULL, lo_leaf INTEGER NOT NULL, hi_leaf INTEGER NOT NULL,
-            session_id TEXT NOT NULL, lo_msg_id INTEGER NOT NULL, hi_msg_id INTEGER NOT NULL,
-            ts_start REAL NOT NULL DEFAULT 0.0, ts_end REAL NOT NULL DEFAULT 0.0,
-            vcc_text TEXT NOT NULL, vcc_index_json TEXT NOT NULL,
-            nap_summary TEXT, nap_source TEXT, nap_due INTEGER NOT NULL DEFAULT 0,
-            created_at REAL NOT NULL DEFAULT 0.0, PRIMARY KEY (level, idx)
-        );
-        CREATE INDEX idx_nodes_nap_due ON nodes (nap_due, level, idx);
-        CREATE TABLE segments (
-            seg_id INTEGER PRIMARY KEY AUTOINCREMENT, leaf_idx INTEGER NOT NULL, session_id TEXT NOT NULL,
-            msg_id INTEGER NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, timestamp REAL NOT NULL DEFAULT 0.0
-        );
-        CREATE VIRTUAL TABLE nodes_fts USING fts5(node_key UNINDEXED, vcc_text, nap_summary, anchors_text, tokenize='porter unicode61');
-        INSERT INTO meta(key, value) VALUES ('schema_version', '1'), ('leaf_count', '2'), ('frontier_parts', '[[1, 0]]');
-        INSERT INTO nodes VALUES (1, 0, 0, 1, 's1', 1, 4, 1700000000, 1700000100, 'det text', '{"anchors":["#999"]}', 'Migrated quantum crystal summary', 'aux', 0, 1700000100);
-        """
-    )
-    conn.commit()
-    conn.close()
-
-    store = AuraStore(db_path=db_path)
-    try:
-        node = store.get_node(1, 0)
-        assert node is not None
-        assert node.reduced_summary == "Migrated quantum crystal summary"
-        assert node.reduced_source == "aux"
-        assert node.anchor_index["anchors"] == ["#999"]
-        assert store.stats()["schema_version"] == 4
-        res = store.recall("quantum crystal", role="summary")
-        assert res["ok"] is True and res["count"] == 1
-        assert res["hits"][0]["node"] == "L1:0"
-    finally:
-        store.close()
 
 
 def test_recall_hybrid_diversity_summary_role_and_exact_anchor(tmp_path: Path) -> None:
@@ -557,7 +510,7 @@ def test_recall_hybrid_diversity_summary_role_and_exact_anchor(tmp_path: Path) -
                 FakeRow(id=2 + k, session_id="s1", role="tool", content=f"nebula check step {k}", tool_name="terminal")
             )
         store.ingest_turn("s1", noisy_rows)
-        # Turn 1: another turn mentioning nebula + filler opener stripping on terse ask
+        # Turn 1: another turn mentioning nebula + terse-prompt tool action surfacing
         store.ingest_turn(
             "s1",
             [
@@ -566,20 +519,19 @@ def test_recall_hybrid_diversity_summary_role_and_exact_anchor(tmp_path: Path) -
                     id=21,
                     session_id="s1",
                     role="assistant",
-                    content="Fair call-outs — Resolved nebula timeout in src/nebula.py cleanly.",
+                    content="Resolved nebula timeout in src/nebula.py cleanly.",
                     tool_calls=[{"function": {"name": "patch", "arguments": json.dumps({"path": "src/nebula.py"})}}],
                 ),
             ],
         )
-        # Verify L0 filler stripping + terse-prompt tool action surfacing
+        # Verify faithful L0 reply preservation + terse-prompt tool action surfacing
         l1_leaf = store.get_node(0, 1)
         assert l1_leaf is not None
-        assert "Fair call-outs" not in l1_leaf.digest
         assert "Resolved nebula timeout" in l1_leaf.digest
         assert "tools: patch src/nebula.py" in l1_leaf.digest
 
         # Reduce branch L1:0 with a chapter summary mentioning nebula
-        store.ensure_parent_node(1, 0, mark_due=True)
+        store.ensure_parent_node(1, 0)
         store.apply_reduction(1, 0, "Fixed nebula outage and PR #777 across two turns.", source="main")
 
         # Hybrid FTS: per-leaf diversity caps turn 0 to <=2 segment hits AND reserves chapter summary slot
@@ -612,7 +564,7 @@ def test_level_triggered_drain_backoff_and_compaction_foveation(tmp_path: Path) 
     seed = AuraStore(hermes_home=home)
     for i in range(4):
         seed.ingest_turn("sess-old", [FakeRow(id=i + 1, session_id="sess-old", role="user", content=f"Old hyperbolic geometry turn {i}")])
-    seed.ensure_parent_node(1, 0, mark_due=True)
+    seed.ensure_parent_node(1, 0)
     seed.apply_reduction(1, 0, "Derived hyperbolic secant scroll law for portfolio.", source="main")
     seed.close()
 
@@ -843,46 +795,14 @@ def test_authoritative_persistence_and_non_primary_engine_isolation(tmp_path: Pa
     verify.close()
 
 
-def test_v2_to_v3_migration_and_message_metadata_grouping(tmp_path: Path) -> None:
-    import sqlite3
+def test_direct_schema_pk_indexed_fts_diversity_and_message_metadata_grouping(tmp_path: Path) -> None:
     from aura.store import SCHEMA_VERSION, group_message_turns
 
-    # 1. Create a v2 database (without anchor_uid column or ingested_uids table) and verify additive v3 upgrade
-    db = tmp_path / "v2_upgrade.db"
-    conn = sqlite3.connect(str(db))
-    conn.executescript(
-        """
-        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE session_cursors (session_id TEXT PRIMARY KEY, last_row_id INTEGER NOT NULL DEFAULT 0, last_timestamp REAL NOT NULL DEFAULT 0.0, updated_at REAL NOT NULL DEFAULT 0.0);
-        CREATE TABLE nodes (
-            level INTEGER NOT NULL, idx INTEGER NOT NULL, lo_leaf INTEGER NOT NULL, hi_leaf INTEGER NOT NULL,
-            session_id TEXT NOT NULL, lo_msg_id INTEGER NOT NULL, hi_msg_id INTEGER NOT NULL,
-            ts_start REAL NOT NULL DEFAULT 0.0, ts_end REAL NOT NULL DEFAULT 0.0,
-            digest TEXT NOT NULL, anchor_index_json TEXT NOT NULL,
-            reduced_summary TEXT, reduced_source TEXT, reduce_due INTEGER NOT NULL DEFAULT 0,
-            created_at REAL NOT NULL DEFAULT 0.0, PRIMARY KEY (level, idx)
-        );
-        CREATE TABLE segments (seg_id INTEGER PRIMARY KEY AUTOINCREMENT, leaf_idx INTEGER NOT NULL, session_id TEXT NOT NULL, msg_id INTEGER NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, timestamp REAL NOT NULL DEFAULT 0.0);
-        INSERT INTO meta(key, value) VALUES
-            ('schema_version', '2'),
-            ('leaf_count', '1'),
-            ('frontier_parts', '[[0, 0]]'),
-            ('session_state:s-old', '{"start_leaf": 0, "snapshot": "legacy snap"}'),
-            ('session_state_order', '["s-old"]');
-        INSERT INTO nodes VALUES (0, 0, 0, 0, 's-old', 10, 11, 100.0, 101.0, 'user: legacy turn', '{"user_asks":["legacy turn"],"files":[],"spills":[],"errors":[],"actions":[],"anchors":[],"sessions":["s-old"],"turn_count":1}', NULL, NULL, 0, 101.0);
-        """
-    )
-    conn.commit()
-    conn.close()
-
+    db = tmp_path / "direct_v1.db"
     st = AuraStore(db_path=db)
-    assert st.stats()["schema_version"] == SCHEMA_VERSION == 4
-    assert st.leaf_count == 1
-    assert st.get_node(0, 0) is not None
-    # Legacy meta session_state:* migrated into slim session_states(session_id, start_leaf, updated_at)
-    assert st.get_session_start_leaf("s-old") == 0
-    assert st._conn.execute("SELECT COUNT(*) FROM meta WHERE key LIKE 'session_state%'").fetchone()[0] == 0
-    # Verify PK-indexable nodes_fts join (no full SCAN on nodes)
+    assert st.stats()["schema_version"] == SCHEMA_VERSION == 1
+    assert st.leaf_count == 0
+    # Verify PK-indexable integer nodes_fts join (no string slicing, no full SCAN on nodes)
     plan = " ".join(
         str(r[-1])
         for r in st._conn.execute(
@@ -890,23 +810,29 @@ def test_v2_to_v3_migration_and_message_metadata_grouping(tmp_path: Path) -> Non
             EXPLAIN QUERY PLAN
             SELECT n.level, n.idx FROM nodes_fts
             JOIN nodes n
-              ON n.level = CAST(substr(nodes_fts.node_key, 1, instr(nodes_fts.node_key, ':') - 1) AS INTEGER)
-             AND n.idx = CAST(substr(nodes_fts.node_key, instr(nodes_fts.node_key, ':') + 1) AS INTEGER)
-            WHERE nodes_fts MATCH '"legacy"'
+              ON n.level = nodes_fts.level
+             AND n.idx = nodes_fts.idx
+            WHERE nodes_fts MATCH '"hypercube"'
             """
         ).fetchall()
     )
     assert "SEARCH n USING" in plan and "SCAN n " not in plan, f"Expected indexed PK seek on nodes, got: {plan}"
-    # Updating existing v2 leaf via physical (session_id, lo_msg_id) backfills anchor_uid & ingested_uids cleanly
-    updated = st.ingest_turn(
-        "s-old",
+    # Verify mid-turn in-place leaf update & message_uid lookup
+    st.ingest_turn(
+        "s-live",
         [
-            {"id": 10, "role": "user", "content": "legacy turn", "message_uid": "uid-legacy-10", "timestamp": 100.0},
-            {"id": 12, "role": "assistant", "content": "completed after upgrade", "message_uid": "uid-legacy-12", "timestamp": 102.0},
+            {"id": 10, "role": "user", "content": "initial turn", "message_uid": "uid-10", "timestamp": 100.0},
+        ],
+    )
+    updated = st.ingest_turn(
+        "s-live",
+        [
+            {"id": 10, "role": "user", "content": "initial turn", "message_uid": "uid-10", "timestamp": 100.0},
+            {"id": 12, "role": "assistant", "content": "completed reply", "message_uid": "uid-12", "timestamp": 102.0},
         ],
     )
     assert updated is not None and updated.idx == 0 and st.leaf_count == 1
-    assert st.find_earliest_leaf_by_uids(["uid-legacy-12"]) == 0
+    assert st.find_earliest_leaf_by_uids(["uid-12"]) == 0
     # Verify SQL window-function diversity prevents a noisy leaf (15 matching segments) from starving other leaves
     noisy_rows = [{"id": 100, "role": "user", "content": "noisy hypercube query", "timestamp": 200.0}]
     for k in range(15):
@@ -1030,3 +956,231 @@ def test_multi_compaction_scaffolding_noop_and_parallel_tool_tail_alignment(tmp_
     assert after_turns_block == turn1_block
     mp_ro._open_store()._conn.execute("PRAGMA query_only = OFF")
     mp_ro.shutdown()
+
+
+def test_due_score_diagonal_folding_rebalance_and_bottom_up_hint(tmp_path: Path) -> None:
+    """Verify scale-invariant due-score folding d(l,i) = (T+1)/2^l - i across fold_frontier,
+    _fit_span_parts, bottom-up manual reduce hints, and non-destructive rebalance_frontier.
+    """
+    cfg = AuraConfig(frontier_high_bytes=6_000, frontier_low_ratio=0.5, node_max_bytes=512, anchor_budget=6)
+    store = AuraStore(db_path=tmp_path / "aura.db", config=cfg)
+    try:
+        # Ingest 96 turns incrementally with periodic fold_frontier() calls
+        for i in range(96):
+            store.ingest_turn(
+                "sess-due",
+                [
+                    FakeRow(
+                        id=i * 2 + 1,
+                        session_id="sess-due",
+                        role="user",
+                        content=f"Turn {i}: refactor kernel component_{i}.py " + ("a" * 80),
+                        timestamp=1_700_000_000.0 + i * 60,
+                    ),
+                    FakeRow(
+                        id=i * 2 + 2,
+                        session_id="sess-due",
+                        role="assistant",
+                        content=f"Completed turn {i} on component_{i}.py",
+                        timestamp=1_700_000_010.0 + i * 60,
+                    ),
+                ],
+            )
+            store.fold_frontier()
+
+        parts = store.get_frontier_parts()
+        assert parts, "Expected non-empty frontier"
+
+        # 1. Strict binary-tree antichain: exact disjoint cover of [0..95], zero ancestor/descendant overlap
+        covered: list[int] = []
+        spans: list[tuple[int, int, int]] = []
+        for lvl, idx in parts:
+            lo = idx << lvl
+            hi = lo + (1 << lvl) - 1
+            covered.extend(range(lo, hi + 1))
+            spans.append((lvl, lo, hi))
+        assert covered == list(range(96))
+        for a_idx, (l1, lo1, hi1) in enumerate(spans):
+            for b_idx, (l2, lo2, hi2) in enumerate(spans):
+                if a_idx != b_idx:
+                    assert hi1 < lo2 or hi2 < lo1, f"Overlap between L{l1}:{lo1}..{hi1} and L{l2}:{lo2}..{hi2}"
+
+        # 2. Scale-invariant diagonal: NO 32x/64x left-first cliff (max(span / age) <= 1.0)
+        max_span_over_age = max(
+            (hi - lo + 1) / (96 - leaf)
+            for _, lo, hi in spans
+            for leaf in range(lo, hi + 1)
+        )
+        assert max_span_over_age <= 1.0 + 1e-9, f"Unexpected resolution cliff: max(span/age)={max_span_over_age}"
+        # Multiple intermediate levels exist (true diagonal staircase, not {L6:1, L0:32})
+        distinct_levels = {lvl for lvl, _ in parts}
+        assert len(distinct_levels) >= 3, f"Expected logarithmic diagonal across >=3 levels, got {parts}"
+
+        # 3. Manual aura_reduce hint (aux_summary=False) MUST point strictly bottom-up (level 1 before level >= 2)
+        rendered = store.render_frontier(include_reduce_hint=True, read_only=True)
+        assert "[reduction due: call aura_reduce(level=1," in rendered, rendered[-200:]
+
+        # 4. Bounded in-session span _fit_span_parts uses the exact same due-score diagonal
+        span_nodes = store._fit_span_parts(16, 95, max_bytes=4_500)
+        span_covered: list[int] = []
+        for n in span_nodes:
+            span_covered.extend(range(n.lo_leaf, n.hi_leaf + 1))
+        assert span_covered == list(range(16, 96))
+        span_max_cliff = max(
+            (n.hi_leaf - n.lo_leaf + 1) / (96 - leaf)
+            for n in span_nodes
+            for leaf in range(n.lo_leaf, n.hi_leaf + 1)
+        )
+        assert span_max_cliff <= 1.0 + 1e-9, f"Bounded span cliff: {span_max_cliff}"
+
+        # 5. Non-destructive rebalance_frontier: force an artificial legacy cliff [L6:0, L0:64..95]
+        #    with pre-reduced summaries on BOTH L6:0 (upper) and L4:0 (lower), then rebalance.
+        top_cliff = store.ensure_parent_node(6, 0)
+        assert top_cliff is not None
+        store.apply_reduction(6, 0, "Cached L6 summary", source="aux")
+        store.apply_reduction(4, 0, "Cached L4 summary", source="aux")
+        with store._lock:
+            store._save_frontier_parts([(6, 0)] + [(0, i) for i in range(64, 96)])
+            store._conn.commit()
+        assert store.get_frontier_parts()[0] == (6, 0)
+
+        store.rebalance_frontier()
+        rebalanced_parts = store.get_frontier_parts()
+        assert (6, 0) not in rebalanced_parts, "Rebalance should unfold legacy L6 cliff into optimal diagonal"
+        reb_covered = [
+            leaf
+            for lvl, idx in rebalanced_parts
+            for leaf in range(idx << lvl, (idx + 1) << lvl)
+        ]
+        assert reb_covered == list(range(96))
+        # Both the cached upper ancestor L6:0 AND lower L4:0 preserve their summaries intact!
+        l6 = store.get_node(6, 0)
+        l4 = store.get_node(4, 0)
+        assert l6 is not None and l6.reduced_summary == "Cached L6 summary"
+        assert l4 is not None and l4.reduced_summary == "Cached L4 summary"
+    finally:
+        store.close()
+
+
+def test_incremental_watermark_after_id_and_normalized_frontier_sql(tmp_path: Path) -> None:
+    """Verify O(1) active_watermark short-circuit, O(delta) ACTIVE after_id tail reads,
+    normalized frontier table line_bytes sync, SQLite LEFT JOIN frontier recall, and
+    incremental _fit_span_parts seeding from existing frontier rows.
+    """
+    from persistence.conversation.messages import MessageId, TranscriptRead, TranscriptView, Watermark
+
+    class TrackingMessagesRepo(FakeMessagesRepo):
+        def __init__(self) -> None:
+            super().__init__()
+            self.rows: list[FakeRow] = []
+            self.prompt_ids: list[int] = []
+            self.read_calls: list[TranscriptRead] = []
+            self.timeline_calls: list[int] = []
+            self.watermark_calls: int = 0
+
+        def add_inc_turn(self, rows: list[FakeRow]) -> None:
+            self.rows.extend(rows)
+            self.prompt_ids.append(rows[0].id)
+
+        def active_watermark(self, session_id: str) -> Watermark:
+            self.watermark_calls += 1
+            return Watermark(MessageId(self.rows[-1].id) if self.rows else None)
+
+        def read_session_timeline(self, session_id: str, *, limit: int = 500, after_row_id: int = 0) -> FakeTimeline:
+            self.timeline_calls.append(after_row_id)
+            entries = tuple(
+                FakeTimelineEntry(row_id=pid, preview=f"p{pid}", timestamp=float(pid))
+                for pid in self.prompt_ids
+                if pid > after_row_id
+            )[:limit]
+            return FakeTimeline(entries=entries)
+
+        def read_transcript(self, session_id: str, request: TranscriptRead = TranscriptRead()) -> tuple[FakeRow, ...]:
+            self.read_calls.append(request)
+            if request.after_id is not None:
+                return tuple(r for r in self.rows if r.id > int(request.after_id))
+            return tuple(self.rows)
+
+    repo = TrackingMessagesRepo()
+    pers = FakePersistence([FakeSessionEntry("s-inc", "local", 1_700_000_000.0)], repo)
+    cfg = AuraConfig(frontier_high_bytes=3_000, frontier_low_ratio=0.5, node_max_bytes=512, anchor_budget=6)
+    store = AuraStore(db_path=tmp_path / "inc.db", config=cfg)
+    try:
+        # Initial cold catch-up (cursor == 0) uses DISPLAY once
+        repo.add_inc_turn([
+            FakeRow(id=10, session_id="s-inc", role="user", content="First turn on hypercube", message_uid="u-10", timestamp=100.0),
+            FakeRow(id=11, session_id="s-inc", role="assistant", content="Done first turn", message_uid="u-11", timestamp=101.0),
+        ])
+        assert store.catch_up_session(pers, "s-inc") == 1
+        assert len(repo.read_calls) == 1 and repo.read_calls[-1].view == TranscriptView.DISPLAY
+        assert store.get_session_cursor_state("s-inc") == (11, 10)
+
+        # Second call on the SAME turn (simulating sync_turn right after on_turn_complete):
+        # MUST short-circuit via active_watermark with ZERO read_transcript calls!
+        assert store.catch_up_session(pers, "s-inc") == 0
+        assert repo.watermark_calls == 1
+        assert len(repo.read_calls) == 1, f"Expected O(1) watermark skip, got extra reads: {repo.read_calls}"
+
+        # Commit turn 2: MUST use O(delta) ACTIVE + after_id=9 (NOT DISPLAY from row 0!)
+        repo.add_inc_turn([
+            FakeRow(id=20, session_id="s-inc", role="user", content="Second turn on witt ring", message_uid="u-20", timestamp=200.0),
+            FakeRow(id=21, session_id="s-inc", role="assistant", content="Done second turn", message_uid="u-21", timestamp=201.0),
+        ])
+        assert store.catch_up_session(pers, "s-inc") == 1
+        assert len(repo.read_calls) == 2
+        assert repo.read_calls[-1].view == TranscriptView.ACTIVE
+        assert repo.read_calls[-1].after_id == MessageId(9)
+        assert repo.timeline_calls[-1] == 10
+        assert store.get_session_cursor_state("s-inc") == (21, 20)
+
+        # Third call with no new rows: O(1) skip again!
+        assert store.catch_up_session(pers, "s-inc") == 0
+        assert len(repo.read_calls) == 2
+
+        # Normalized frontier table tracks exact line_bytes and updates incrementally on apply_reduction
+        for idx in range(2, 28):
+            base = (idx + 1) * 10
+            repo.add_inc_turn([
+                FakeRow(id=base, session_id="s-inc", role="user", content=f"Turn {idx} payload " + ("q" * 90), message_uid=f"u-{base}", timestamp=float(base)),
+                FakeRow(id=base + 1, session_id="s-inc", role="assistant", content=f"Reply {idx}", message_uid=f"u-{base+1}", timestamp=float(base + 1)),
+            ])
+            store.catch_up_session(pers, "s-inc")
+            store.fold_frontier()
+
+        # Verify frontier table line_bytes matches actual rendered node bytes 1-to-1
+        st_before = store.stats()
+        actual_bytes = sum(n.line_bytes() for n in store.get_frontier_nodes())
+        assert st_before["frontier_bytes"] == actual_bytes
+
+        # Apply a reduction to a frontier branch node and verify frontier.line_bytes stays exact!
+        branch = next((n for n in store.get_frontier_nodes() if n.level >= 1), None)
+        assert branch is not None
+        store.apply_reduction(branch.level, branch.idx, "Tight summary")
+        assert store.stats()["frontier_bytes"] == sum(n.line_bytes() for n in store.get_frontier_nodes())
+
+        # Verify recall covering frontier_node is resolved via SQLite LEFT JOIN frontier
+        rec = store.recall("hypercube", mode="fts")
+        assert rec["ok"] and rec["hits"]
+        expected_cover = next(f"L{n.level}:{n.idx}" for n in store.get_frontier_nodes() if n.lo_leaf <= 0 <= n.hi_leaf)
+        assert all(h["frontier_node"] == expected_cover for h in rec["hits"] if h.get("leaf_idx") == 0)
+
+        # Verify single-query find_focus_nodes finds historical branches strictly before leaf 26
+        focus = store.find_focus_nodes("Tight summary", before_leaf=26, limit=2)
+        assert focus and all(n.hi_leaf < 26 and n.level >= 1 for n in focus)
+
+        # Verify incremental _fit_span_parts reuses already-folded frontier branches cleanly
+        span_nodes = store._fit_span_parts(0, 27, max_bytes=3_000)
+        covered = [x for n in span_nodes for x in range(n.lo_leaf, n.hi_leaf + 1)]
+        assert covered == list(range(28))
+
+        # Verify pure relational schema: no meta table, no anchor_index_json / reduce_due columns,
+        # normalized config_overrides & node_anchors, and indexed lookup on node_anchors!
+        tables = {str(r[0]) for r in store._conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert "meta" not in tables
+        assert {"config_overrides", "frontier", "node_anchors", "nodes", "segments", "ingested_uids", "session_cursors", "session_states"}.issubset(tables)
+        node_cols = {str(r[1]) for r in store._conn.execute("PRAGMA table_info(nodes)").fetchall()}
+        assert "anchor_index_json" not in node_cols and "reduce_due" not in node_cols and "turn_count" in node_cols
+        assert store.find_session_leaf_by_user_text("s-inc", "Second turn on witt ring") == 1
+        assert store.recall("hypercube", mode="anchor")["ok"]
+    finally:
+        store.close()

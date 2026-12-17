@@ -89,7 +89,7 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             default="32000",
             inline=True,
             group="Budgets",
-            description="Upper byte ceiling (~8K tokens) before oldest sibling pairs fold in the frontier.",
+            description="Upper byte ceiling (~8K tokens) before most-due sibling pairs fold in the frontier.",
         ),
         ProviderField(
             key="frontier_low_ratio",

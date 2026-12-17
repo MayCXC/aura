@@ -148,12 +148,13 @@ class AuraMemoryProvider(MemoryProvider):
             return
         try:
             store = self._open_store()
+            cfg = store.config()
             sid = str(session_id or self._session_id)
             if sid:
                 reader = self._open_persistence_reader()
-                ingested = store.sync_session_turns(sid, persistence=reader, messages=messages)
+                ingested = store.sync_session_turns(sid, persistence=reader, messages=messages, cfg=cfg)
                 if ingested > 0:
-                    store.fold_frontier()
+                    store.fold_frontier(cfg=cfg)
             self._aux.drain(store, limit=4)
         except Exception as exc:
             logger.debug("Aura sync_turn skipped: %s", exc)

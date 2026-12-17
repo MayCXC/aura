@@ -7,7 +7,7 @@ direct-path fallback for standalone tests/CLI. Zero files outside SQLite.
 
 from __future__ import annotations
 
-import json
+import heapq
 import logging
 import re
 import sqlite3
@@ -32,7 +32,17 @@ from .extract import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 1
+_ANCHOR_KINDS: tuple[str, ...] = ("user_asks", "files", "spills", "errors", "actions", "anchors", "sessions")
+_SQL_CHUNK = 450
+_NODE_COLS = (
+    "level, idx, lo_leaf, hi_leaf, session_id, lo_msg_id, hi_msg_id, "
+    "ts_start, ts_end, digest, turn_count, reduced_summary, reduced_source"
+)
+_NODE_COLS_N = (
+    "n.level, n.idx, n.lo_leaf, n.hi_leaf, n.session_id, n.lo_msg_id, n.hi_msg_id, "
+    "n.ts_start, n.ts_end, n.digest, n.turn_count, n.reduced_summary, n.reduced_source"
+)
 _NON_HUMAN_USER_DISPLAY_KINDS = frozenset({"hidden", "failed_turn", "content_refused", "async_delegation_complete"})
 
 
@@ -45,8 +55,9 @@ def _hidden_session_sources() -> frozenset[str]:
     except Exception:
         return frozenset({"subagent", "kanban", "tool", "oneshot"})
 
+
 _SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS meta (
+CREATE TABLE IF NOT EXISTS config_overrides (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
@@ -54,6 +65,7 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE TABLE IF NOT EXISTS session_cursors (
     session_id TEXT PRIMARY KEY,
     last_row_id INTEGER NOT NULL DEFAULT 0,
+    last_prompt_row_id INTEGER NOT NULL DEFAULT 0,
     last_timestamp REAL NOT NULL DEFAULT 0.0,
     updated_at REAL NOT NULL DEFAULT 0.0
 );
@@ -63,6 +75,16 @@ CREATE TABLE IF NOT EXISTS session_states (
     start_leaf INTEGER NOT NULL,
     updated_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS frontier (
+    lo_leaf INTEGER PRIMARY KEY,
+    hi_leaf INTEGER NOT NULL,
+    level INTEGER NOT NULL,
+    idx INTEGER NOT NULL,
+    line_bytes INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_frontier_node ON frontier (level, idx);
 
 CREATE TABLE IF NOT EXISTS nodes (
     level INTEGER NOT NULL,
@@ -75,17 +97,28 @@ CREATE TABLE IF NOT EXISTS nodes (
     ts_start REAL NOT NULL DEFAULT 0.0,
     ts_end REAL NOT NULL DEFAULT 0.0,
     digest TEXT NOT NULL,
-    anchor_index_json TEXT NOT NULL,
+    turn_count INTEGER NOT NULL DEFAULT 1,
     reduced_summary TEXT,
     reduced_source TEXT,
-    reduce_due INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL DEFAULT 0.0,
     anchor_uid TEXT,
     PRIMARY KEY (level, idx)
 );
 
 CREATE INDEX IF NOT EXISTS idx_nodes_leaves ON nodes (lo_leaf, hi_leaf);
-CREATE INDEX IF NOT EXISTS idx_nodes_reduce_due ON nodes (reduce_due, level, idx);
+CREATE INDEX IF NOT EXISTS idx_nodes_anchor_uid ON nodes (anchor_uid) WHERE level = 0 AND anchor_uid IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS node_anchors (
+    level INTEGER NOT NULL,
+    idx INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    ord INTEGER NOT NULL,
+    value TEXT NOT NULL,
+    value_lc TEXT NOT NULL,
+    PRIMARY KEY (level, idx, kind, ord)
+);
+
+CREATE INDEX IF NOT EXISTS idx_node_anchors_leaf_val ON node_anchors (kind, value_lc, idx) WHERE level = 0;
 
 CREATE TABLE IF NOT EXISTS segments (
     seg_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -113,11 +146,9 @@ CREATE INDEX IF NOT EXISTS idx_ingested_uids_leaf ON ingested_uids (leaf_idx);
 
 _UNREDUCED_FRONTIER_SUBTREE_CTE = """
 WITH RECURSIVE subtree(level, idx) AS (
-    SELECT CAST(json_extract(fp.value, '$[0]') AS INTEGER),
-           CAST(json_extract(fp.value, '$[1]') AS INTEGER)
-    FROM meta, json_each(meta.value) AS fp
-    WHERE meta.key = 'frontier_parts'
-      AND CAST(json_extract(fp.value, '$[0]') AS INTEGER) >= 1
+    SELECT level, idx
+    FROM frontier
+    WHERE level >= 1
     UNION
     SELECT s.level - 1, 2 * s.idx
     FROM subtree s
@@ -237,7 +268,6 @@ class TreeNode:
     anchor_index: dict[str, Any]
     reduced_summary: Optional[str]
     reduced_source: Optional[str]
-    reduce_due: bool
 
     @property
     def span(self) -> int:
@@ -385,115 +415,9 @@ class AuraStore:
         self._init_schema()
         self._config_override = config
 
-    def _migrate_v1_if_needed(self) -> bool:
-        """Atomically migrate v1 column names (vcc_*/nap_*) to v2 (digest/anchor_index/reduced_*)."""
-        existing = self._conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='nodes'"
-        ).fetchone()
-        if existing is None:
-            return False
-        cols = {str(r[1]) for r in self._conn.execute("PRAGMA table_info(nodes)").fetchall()}
-        renames = (
-            ("vcc_text", "digest"),
-            ("vcc_index_json", "anchor_index_json"),
-            ("nap_summary", "reduced_summary"),
-            ("nap_source", "reduced_source"),
-            ("nap_due", "reduce_due"),
-        )
-        migrated = False
-        for old_col, new_col in renames:
-            if old_col in cols and new_col not in cols:
-                self._conn.execute(f"ALTER TABLE nodes RENAME COLUMN {old_col} TO {new_col}")
-                migrated = True
-        if migrated:
-            self._conn.execute("DROP INDEX IF EXISTS idx_nodes_nap_due")
-            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_nodes_reduce_due ON nodes (reduce_due, level, idx)")
-        return migrated
-
-    def _migrate_v2_if_needed(self) -> None:
-        """Additively migrate v2 databases to v3 (logical ``message_uid`` identity on leaves and ingested rows)."""
-        existing = self._conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='nodes'"
-        ).fetchone()
-        if existing is None:
-            return
-        cols = {str(r[1]) for r in self._conn.execute("PRAGMA table_info(nodes)").fetchall()}
-        if "anchor_uid" not in cols:
-            self._conn.execute("ALTER TABLE nodes ADD COLUMN anchor_uid TEXT")
-        self._conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_nodes_anchor_uid ON nodes (anchor_uid) "
-            "WHERE level = 0 AND anchor_uid IS NOT NULL"
-        )
-
-    def _migrate_v3_session_states_if_needed(self) -> None:
-        """Migrate legacy ``meta`` keys or v4 snapshot-bearing ``session_states`` into slim ``(session_id, start_leaf, updated_at)``."""
-        # 1. If a pre-cleanup v4 table has redundant snapshot/seq columns, slim it down cleanly
-        cols = {str(r[1]) for r in self._conn.execute("PRAGMA table_info(session_states)").fetchall()}
-        if "snapshot" in cols or "seq" in cols:
-            self._conn.executescript(
-                """
-                DROP INDEX IF EXISTS idx_session_states_seq;
-                CREATE TABLE session_states_new (
-                    session_id TEXT PRIMARY KEY,
-                    start_leaf INTEGER NOT NULL,
-                    updated_at REAL NOT NULL
-                );
-                INSERT OR IGNORE INTO session_states_new(session_id, start_leaf, updated_at)
-                    SELECT session_id, start_leaf, updated_at FROM session_states;
-                DROP TABLE session_states;
-                ALTER TABLE session_states_new RENAME TO session_states;
-                """
-            )
-        # 2. Migrate any legacy meta session_state:* / session_start_leaf:* keys
-        legacy_rows = self._conn.execute(
-            "SELECT key, value FROM meta WHERE key LIKE 'session_state:%' OR key LIKE 'session_start_leaf:%'"
-        ).fetchall()
-        if not legacy_rows:
-            return
-        now = time.time()
-        migrated_sids: set[str] = set()
-        for k, v in legacy_rows:
-            ks = str(k)
-            if ks.startswith("session_state:"):
-                sid = ks[len("session_state:") :]
-                if not sid:
-                    continue
-                try:
-                    obj = json.loads(str(v))
-                except Exception:
-                    continue
-                if isinstance(obj, dict) and "start_leaf" in obj:
-                    self._conn.execute(
-                        "INSERT OR IGNORE INTO session_states(session_id, start_leaf, updated_at) VALUES (?, ?, ?)",
-                        (sid, max(0, int(obj["start_leaf"])), now),
-                    )
-                    migrated_sids.add(sid)
-        for k, v in legacy_rows:
-            ks = str(k)
-            if ks.startswith("session_start_leaf:"):
-                sid = ks[len("session_start_leaf:") :]
-                if not sid or sid in migrated_sids:
-                    continue
-                try:
-                    sl = max(0, int(str(v)))
-                except ValueError:
-                    sl = 0
-                self._conn.execute(
-                    "INSERT OR IGNORE INTO session_states(session_id, start_leaf, updated_at) VALUES (?, ?, ?)",
-                    (sid, sl, now),
-                )
-        self._conn.execute(
-            "DELETE FROM meta WHERE key = 'session_state_order' "
-            "OR key LIKE 'session_state:%' OR key LIKE 'session_start_leaf:%' OR key LIKE 'session_snapshot:%'"
-        )
-
     def _init_schema(self) -> None:
         with self._lock:
-            migrated = self._migrate_v1_if_needed()
             self._conn.executescript(_SCHEMA_SQL)
-            self._migrate_v2_if_needed()
-            self._migrate_v3_session_states_if_needed()
-            rebuild_nodes_fts = migrated
             try:
                 self._conn.execute(
                     """
@@ -503,18 +427,11 @@ class AuraStore:
                     )
                     """
                 )
-                fts_exists = self._conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name='nodes_fts'"
-                ).fetchone()
-                if fts_exists is not None:
-                    fts_cols = {str(r[1]) for r in self._conn.execute("PRAGMA table_info(nodes_fts)").fetchall()}
-                    if "vcc_text" in fts_cols or "nap_summary" in fts_cols or "digest" not in fts_cols:
-                        self._conn.execute("DROP TABLE IF EXISTS nodes_fts")
-                        rebuild_nodes_fts = True
                 self._conn.execute(
                     """
                     CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
-                        node_key UNINDEXED,
+                        level UNINDEXED,
+                        idx UNINDEXED,
                         digest,
                         reduced_summary,
                         anchors_text,
@@ -524,29 +441,9 @@ class AuraStore:
                 )
                 self._fts_enabled = True
             except sqlite3.DatabaseError as exc:
-                logger.warning("Aura FTS5 porter unavailable (%s); falling back to LIKE/regex recall", exc)
+                logger.warning("Aura FTS5 porter unavailable (%s); falling back to regex recall", exc)
                 self._fts_enabled = False
-            if rebuild_nodes_fts and self._fts_enabled:
-                rows = self._conn.execute(
-                    """
-                    SELECT level, idx, lo_leaf, hi_leaf, session_id, lo_msg_id, hi_msg_id,
-                           ts_start, ts_end, digest, anchor_index_json, reduced_summary, reduced_source, reduce_due
-                    FROM nodes
-                    """
-                ).fetchall()
-                for row in rows:
-                    self._sync_node_fts(self._row_to_node(row))
-            self._conn.execute(
-                "INSERT INTO meta(key, value) VALUES ('schema_version', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (str(SCHEMA_VERSION),),
-            )
-            self._conn.execute(
-                "INSERT OR IGNORE INTO meta(key, value) VALUES ('leaf_count', '0')"
-            )
-            self._conn.execute(
-                "INSERT OR IGNORE INTO meta(key, value) VALUES ('frontier_parts', '[]')"
-            )
+            self._conn.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")
             self._conn.commit()
 
     def close(self) -> None:
@@ -556,41 +453,40 @@ class AuraStore:
             except Exception:
                 pass
 
-    # -- Meta & config helpers ------------------------------------------------
-
-    def _get_meta(self, key: str, default: str = "") -> str:
-        row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
-        return str(row[0]) if row is not None else default
-
-    def _set_meta(self, key: str, value: str) -> None:
-        self._conn.execute(
-            "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (key, value),
-        )
+    # -- Normalized config overrides & derived counters -----------------------
 
     def read_config_overrides(self) -> dict[str, Any]:
         with self._lock:
-            raw = self._get_meta("config_overrides", "{}")
-            try:
-                data = json.loads(raw)
-                return data if isinstance(data, dict) else {}
-            except Exception:
+            rows = self._conn.execute("SELECT key, value FROM config_overrides").fetchall()
+            if not rows:
                 return {}
+            return parse_editable_overrides({str(k): str(v) for k, v in rows})
 
     def write_config_overrides(self, values: Mapping[str, Any]) -> dict[str, Any]:
         with self._lock:
-            current = self.read_config_overrides()
+            to_delete: list[tuple[str]] = []
             non_null: dict[str, Any] = {}
             for k, v in values.items():
                 if v is None:
-                    current.pop(k, None)
+                    to_delete.append((str(k),))
                 else:
-                    non_null[k] = v
+                    non_null[str(k)] = v
+            if to_delete:
+                self._conn.executemany("DELETE FROM config_overrides WHERE key = ?", to_delete)
             parsed = parse_editable_overrides(non_null)
-            current.update(parsed)
-            self._set_meta("config_overrides", json.dumps(current, sort_keys=True))
+            if parsed:
+                self._conn.executemany(
+                    """
+                    INSERT INTO config_overrides(key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    [
+                        (k, ("true" if v else "false") if isinstance(v, bool) else str(v))
+                        for k, v in parsed.items()
+                    ],
+                )
             self._conn.commit()
-            return current
+            return self.read_config_overrides()
 
     def config(self) -> AuraConfig:
         if self._config_override is not None:
@@ -599,23 +495,65 @@ class AuraStore:
 
     @property
     def leaf_count(self) -> int:
+        """O(1) right-edge B-tree seek on ``nodes(level=0)`` — cannot drift from stored leaves."""
         with self._lock:
-            try:
-                return int(self._get_meta("leaf_count", "0"))
-            except ValueError:
-                return 0
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(idx) + 1, 0) FROM nodes WHERE level = 0"
+            ).fetchone()
+            return int(row[0] or 0) if row is not None else 0
 
     def get_frontier_parts(self) -> list[tuple[int, int]]:
         with self._lock:
-            raw = self._get_meta("frontier_parts", "[]")
-            try:
-                parsed = json.loads(raw)
-                return [(int(pair[0]), int(pair[1])) for pair in parsed if isinstance(pair, (list, tuple)) and len(pair) == 2]
-            except Exception:
-                return []
+            rows = self._conn.execute(
+                "SELECT level, idx FROM frontier ORDER BY lo_leaf ASC"
+            ).fetchall()
+            return [(int(r[0]), int(r[1])) for r in rows]
 
-    def _save_frontier_parts(self, parts: Sequence[tuple[int, int]]) -> None:
-        self._set_meta("frontier_parts", json.dumps([[lvl, idx] for lvl, idx in parts]))
+    def _save_frontier_parts(
+        self,
+        parts: Sequence[tuple[int, int]],
+        *,
+        sizes: Optional[Mapping[tuple[int, int], int]] = None,
+    ) -> None:
+        """Replace the normalized ``frontier`` table atomically from ordered ``(level, idx)`` pairs."""
+        self._conn.execute("DELETE FROM frontier")
+        if not parts:
+            return
+        if sizes is not None:
+            rows = [
+                (
+                    int(idx) << int(lvl),
+                    ((int(idx) + 1) << int(lvl)) - 1,
+                    int(lvl),
+                    int(idx),
+                    int(sizes[(int(lvl), int(idx))]),
+                )
+                for lvl, idx in parts
+            ]
+        else:
+            nodes = self._get_nodes_for_parts(parts)
+            rows = [
+                (n.lo_leaf, n.hi_leaf, n.level, n.idx, n.line_bytes())
+                for n in nodes
+            ]
+        self._conn.executemany(
+            "INSERT INTO frontier(lo_leaf, hi_leaf, level, idx, line_bytes) VALUES (?, ?, ?, ?, ?)",
+            rows,
+        )
+
+    def _append_frontier_leaf(self, node: TreeNode) -> None:
+        """O(1) single-row append of a newly ingested leaf onto ``frontier``."""
+        self._conn.execute(
+            "INSERT OR REPLACE INTO frontier(lo_leaf, hi_leaf, level, idx, line_bytes) VALUES (?, ?, 0, ?, ?)",
+            (node.lo_leaf, node.hi_leaf, node.idx, node.line_bytes()),
+        )
+
+    def _update_frontier_line_bytes(self, node: TreeNode) -> None:
+        """O(1) incremental byte-length sync whenever a node currently on ``frontier`` changes."""
+        self._conn.execute(
+            "UPDATE frontier SET line_bytes = ? WHERE level = ? AND idx = ?",
+            (node.line_bytes(), node.level, node.idx),
+        )
 
     def get_session_cursor(self, session_id: str) -> int:
         with self._lock:
@@ -625,17 +563,36 @@ class AuraStore:
             ).fetchone()
             return int(row[0]) if row is not None else 0
 
-    def _set_session_cursor(self, session_id: str, last_row_id: int, ts: float) -> None:
+    def get_session_cursor_state(self, session_id: str) -> tuple[int, int]:
+        """Return ``(last_row_id, last_prompt_row_id)`` for ``session_id``."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT last_row_id, last_prompt_row_id FROM session_cursors WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return 0, 0
+            return int(row[0] or 0), int(row[1] or 0)
+
+    def _set_session_cursor(
+        self,
+        session_id: str,
+        last_row_id: int,
+        ts: float,
+        *,
+        last_prompt_row_id: int = 0,
+    ) -> None:
         self._conn.execute(
             """
-            INSERT INTO session_cursors(session_id, last_row_id, last_timestamp, updated_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO session_cursors(session_id, last_row_id, last_prompt_row_id, last_timestamp, updated_at)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(session_id) DO UPDATE SET
                 last_row_id = MAX(session_cursors.last_row_id, excluded.last_row_id),
+                last_prompt_row_id = MAX(session_cursors.last_prompt_row_id, excluded.last_prompt_row_id),
                 last_timestamp = MAX(session_cursors.last_timestamp, excluded.last_timestamp),
                 updated_at = excluded.updated_at
             """,
-            (session_id, int(last_row_id), float(ts), time.time()),
+            (session_id, int(last_row_id), int(last_prompt_row_id), float(ts), time.time()),
         )
 
     def get_session_start_leaf(self, session_id: str) -> Optional[int]:
@@ -710,29 +667,29 @@ class AuraStore:
             return int(row[0]) if row is not None and row[0] is not None else None
 
     def find_earliest_leaf_by_uids(self, msg_uids: Sequence[str]) -> Optional[int]:
-        """Return the earliest ``L0`` leaf index covering any of ``msg_uids`` via one ``UNION ALL`` + ``json_each`` query."""
+        """Return the earliest ``L0`` leaf index covering any of ``msg_uids`` via indexed ``IN`` lookups."""
         cleaned = list(dict.fromkeys(str(u).strip() for u in msg_uids if isinstance(u, str) and u.strip()))
         if not cleaned:
             return None
-        uid_json = json.dumps(cleaned)
+        earliest: Optional[int] = None
         with self._lock:
-            row = self._conn.execute(
-                """
-                WITH target_uids(uid) AS (SELECT value FROM json_each(?))
-                SELECT MIN(leaf_idx) FROM (
-                    SELECT u.leaf_idx AS leaf_idx
-                    FROM ingested_uids u
-                    JOIN target_uids t ON t.uid = u.msg_uid
-                    UNION ALL
-                    SELECT n.idx AS leaf_idx
-                    FROM nodes n
-                    JOIN target_uids t ON t.uid = n.anchor_uid
-                    WHERE n.level = 0
-                )
-                """,
-                (uid_json,),
-            ).fetchone()
-            return int(row[0]) if row is not None and row[0] is not None else None
+            for start in range(0, len(cleaned), _SQL_CHUNK):
+                chunk = cleaned[start : start + _SQL_CHUNK]
+                ph = ",".join("?" for _ in chunk)
+                row = self._conn.execute(
+                    f"""
+                    SELECT MIN(leaf_idx) FROM (
+                        SELECT leaf_idx FROM ingested_uids WHERE msg_uid IN ({ph})
+                        UNION ALL
+                        SELECT idx AS leaf_idx FROM nodes WHERE level = 0 AND anchor_uid IN ({ph})
+                    )
+                    """,
+                    chunk + chunk,
+                ).fetchone()
+                if row is not None and row[0] is not None:
+                    cand = int(row[0])
+                    earliest = cand if earliest is None else min(earliest, cand)
+        return earliest
 
     def highest_leaf_for_session(self, session_id: str) -> Optional[int]:
         """Return the highest ``L0`` leaf index ingested for ``session_id``, or None."""
@@ -752,60 +709,101 @@ class AuraStore:
         *,
         min_leaf: int = 0,
     ) -> Optional[int]:
-        """Find the latest ``L0`` leaf (``idx >= min_leaf``) in ``session_id`` whose user ask matches ``user_text`` via ``json_extract``."""
+        """Find the latest ``L0`` leaf (``idx >= min_leaf``) in ``session_id`` matching ``user_text`` via indexed ``node_anchors``."""
         needle = one_line(clean_text(user_text), 140)
         if not session_id or not needle:
             return None
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT idx
-                FROM nodes
-                WHERE level = 0
-                  AND session_id = ?
-                  AND idx >= ?
-                  AND json_extract(anchor_index_json, '$.user_asks[0]') = ?
-                ORDER BY idx DESC
+                SELECT n.idx
+                FROM node_anchors a
+                JOIN nodes n ON n.level = 0 AND n.idx = a.idx
+                WHERE a.level = 0
+                  AND a.kind = 'user_asks'
+                  AND a.ord = 0
+                  AND a.value = ?
+                  AND n.session_id = ?
+                  AND n.idx >= ?
+                ORDER BY n.idx DESC
                 LIMIT 1
                 """,
-                (session_id, max(0, int(min_leaf)), needle),
+                (needle, session_id, max(0, int(min_leaf))),
             ).fetchone()
             return int(row[0]) if row is not None and row[0] is not None else None
 
-    # -- Node CRUD & FTS sync -------------------------------------------------
+    # -- Node CRUD, normalized node_anchors, & FTS sync -----------------------
+
+    def _load_anchors_for_keys(
+        self,
+        keys: Sequence[tuple[int, int]],
+    ) -> dict[tuple[int, int], dict[str, list[str]]]:
+        """Batch-load normalized ``node_anchors`` rows for ``keys`` via ``VALUES`` CTEs (zero JSON, zero N+1)."""
+        out: dict[tuple[int, int], dict[str, list[str]]] = {}
+        if not keys:
+            return out
+        unique_keys = list(dict.fromkeys((int(lvl), int(i)) for lvl, i in keys))
+        for start in range(0, len(unique_keys), _SQL_CHUNK):
+            chunk = unique_keys[start : start + _SQL_CHUNK]
+            vals_sql = ",".join("(?, ?)" for _ in chunk)
+            params: list[int] = []
+            for lvl, i in chunk:
+                params.append(lvl)
+                params.append(i)
+            rows = self._conn.execute(
+                f"""
+                WITH target(level, idx) AS (VALUES {vals_sql})
+                SELECT a.level, a.idx, a.kind, a.value
+                FROM target t
+                JOIN node_anchors a ON a.level = t.level AND a.idx = t.idx
+                ORDER BY a.level, a.idx, a.kind, a.ord ASC
+                """,
+                params,
+            ).fetchall()
+            for lvl, i, kind, val in rows:
+                bucket = out.setdefault((int(lvl), int(i)), {})
+                bucket.setdefault(str(kind), []).append(str(val))
+        return out
+
+    def _rows_to_nodes(self, rows: Sequence[tuple[Any, ...]]) -> list[TreeNode]:
+        if not rows:
+            return []
+        keys = [(int(r[0]), int(r[1])) for r in rows]
+        anchors_by_key = self._load_anchors_for_keys(keys)
+        out: list[TreeNode] = []
+        for row in rows:
+            lvl = int(row[0])
+            idx = int(row[1])
+            turn_count = int(row[10] or 1)
+            raw_map = anchors_by_key.get((lvl, idx), {})
+            idx_obj: dict[str, Any] = {k: list(raw_map.get(k, ())) for k in _ANCHOR_KINDS}
+            idx_obj["turn_count"] = turn_count
+            out.append(
+                TreeNode(
+                    level=lvl,
+                    idx=idx,
+                    lo_leaf=int(row[2]),
+                    hi_leaf=int(row[3]),
+                    session_id=str(row[4]),
+                    lo_msg_id=int(row[5]),
+                    hi_msg_id=int(row[6]),
+                    ts_start=float(row[7]),
+                    ts_end=float(row[8]),
+                    digest=str(row[9]),
+                    anchor_index=idx_obj,
+                    reduced_summary=str(row[11]) if row[11] is not None else None,
+                    reduced_source=str(row[12]) if row[12] is not None else None,
+                )
+            )
+        return out
 
     def _row_to_node(self, row: tuple[Any, ...]) -> TreeNode:
-        try:
-            idx_obj = json.loads(row[10])
-            if not isinstance(idx_obj, dict):
-                idx_obj = {}
-        except Exception:
-            idx_obj = {}
-        return TreeNode(
-            level=int(row[0]),
-            idx=int(row[1]),
-            lo_leaf=int(row[2]),
-            hi_leaf=int(row[3]),
-            session_id=str(row[4]),
-            lo_msg_id=int(row[5]),
-            hi_msg_id=int(row[6]),
-            ts_start=float(row[7]),
-            ts_end=float(row[8]),
-            digest=str(row[9]),
-            anchor_index=idx_obj,
-            reduced_summary=str(row[11]) if row[11] is not None else None,
-            reduced_source=str(row[12]) if row[12] is not None else None,
-            reduce_due=bool(row[13]),
-        )
+        return self._rows_to_nodes([row])[0]
 
     def get_node(self, level: int, idx: int) -> Optional[TreeNode]:
         with self._lock:
             row = self._conn.execute(
-                """
-                SELECT level, idx, lo_leaf, hi_leaf, session_id, lo_msg_id, hi_msg_id,
-                       ts_start, ts_end, digest, anchor_index_json, reduced_summary, reduced_source, reduce_due
-                FROM nodes WHERE level = ? AND idx = ?
-                """,
+                f"SELECT {_NODE_COLS} FROM nodes WHERE level = ? AND idx = ?",
                 (int(level), int(idx)),
             ).fetchone()
             return self._row_to_node(row) if row is not None else None
@@ -813,25 +811,40 @@ class AuraStore:
     def _sync_node_fts(self, node: TreeNode) -> None:
         if not self._fts_enabled:
             return
-        nkey = f"{node.level}:{node.idx}"
         anchors_text = " ".join(
             list(node.anchor_index.get("anchors") or [])
             + list(node.anchor_index.get("files") or [])
             + list(node.anchor_index.get("errors") or [])
         )
-        self._conn.execute("DELETE FROM nodes_fts WHERE node_key = ?", (nkey,))
+        self._conn.execute("DELETE FROM nodes_fts WHERE level = ? AND idx = ?", (node.level, node.idx))
         self._conn.execute(
-            "INSERT INTO nodes_fts(node_key, digest, reduced_summary, anchors_text) VALUES (?, ?, ?, ?)",
-            (nkey, node.digest, node.reduced_summary or "", anchors_text),
+            "INSERT INTO nodes_fts(level, idx, digest, reduced_summary, anchors_text) VALUES (?, ?, ?, ?, ?)",
+            (node.level, node.idx, node.digest, node.reduced_summary or "", anchors_text),
         )
 
+    def _upsert_node_anchors(self, level: int, idx: int, anchor_index: Mapping[str, Any]) -> None:
+        self._conn.execute("DELETE FROM node_anchors WHERE level = ? AND idx = ?", (int(level), int(idx)))
+        rows: list[tuple[int, int, str, int, str, str]] = []
+        for kind in _ANCHOR_KINDS:
+            items = anchor_index.get(kind) or ()
+            for ord_i, val in enumerate(items):
+                s = str(val)
+                if s:
+                    rows.append((int(level), int(idx), kind, ord_i, s, s.lower()))
+        if rows:
+            self._conn.executemany(
+                "INSERT INTO node_anchors(level, idx, kind, ord, value, value_lc) VALUES (?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+
     def _upsert_node(self, node: TreeNode, *, anchor_uid: Optional[str] = None) -> None:
+        turn_count = int(node.anchor_index.get("turn_count") or node.span)
         self._conn.execute(
             """
             INSERT INTO nodes(
                 level, idx, lo_leaf, hi_leaf, session_id, lo_msg_id, hi_msg_id,
-                ts_start, ts_end, digest, anchor_index_json, reduced_summary, reduced_source, reduce_due, created_at, anchor_uid
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ts_start, ts_end, digest, turn_count, reduced_summary, reduced_source, created_at, anchor_uid
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(level, idx) DO UPDATE SET
                 lo_leaf = excluded.lo_leaf,
                 hi_leaf = excluded.hi_leaf,
@@ -841,10 +854,9 @@ class AuraStore:
                 ts_start = excluded.ts_start,
                 ts_end = excluded.ts_end,
                 digest = excluded.digest,
-                anchor_index_json = excluded.anchor_index_json,
+                turn_count = excluded.turn_count,
                 reduced_summary = COALESCE(nodes.reduced_summary, excluded.reduced_summary),
                 reduced_source = COALESCE(nodes.reduced_source, excluded.reduced_source),
-                reduce_due = CASE WHEN nodes.reduced_summary IS NOT NULL THEN 0 ELSE MAX(nodes.reduce_due, excluded.reduce_due) END,
                 anchor_uid = COALESCE(nodes.anchor_uid, excluded.anchor_uid)
             """,
             (
@@ -858,50 +870,58 @@ class AuraStore:
                 node.ts_start,
                 node.ts_end,
                 node.digest,
-                json.dumps(node.anchor_index, sort_keys=True),
+                turn_count,
                 node.reduced_summary,
                 node.reduced_source,
-                1 if node.reduce_due else 0,
                 time.time(),
                 anchor_uid,
             ),
         )
+        self._upsert_node_anchors(node.level, node.idx, node.anchor_index)
         refreshed = self.get_node(node.level, node.idx)
         if refreshed is not None:
             self._sync_node_fts(refreshed)
+            self._update_frontier_line_bytes(refreshed)
 
     def _known_uids(self, uids: Sequence[str]) -> set[str]:
-        """Return the subset of ``uids`` already present in ``ingested_uids`` in one ``json_each`` JOIN."""
+        """Return the subset of ``uids`` already present in ``ingested_uids`` via indexed ``IN`` lookup."""
         cleaned = list(dict.fromkeys(u for u in uids if u))
         if not cleaned:
             return set()
-        rows = self._conn.execute(
-            """
-            SELECT u.msg_uid
-            FROM ingested_uids u
-            JOIN json_each(?) AS target ON target.value = u.msg_uid
-            """,
-            (json.dumps(cleaned),),
-        ).fetchall()
-        return {str(r[0]) for r in rows}
+        found: set[str] = set()
+        for start in range(0, len(cleaned), _SQL_CHUNK):
+            chunk = cleaned[start : start + _SQL_CHUNK]
+            ph = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT msg_uid FROM ingested_uids WHERE msg_uid IN ({ph})",
+                chunk,
+            ).fetchall()
+            found.update(str(r[0]) for r in rows)
+        return found
 
     def _has_unseen_uids(self, uids: Sequence[str]) -> bool:
         """True if any UID in ``uids`` is absent from ``ingested_uids`` (SQL ``NOT EXISTS`` anti-join)."""
         cleaned = list(dict.fromkeys(u for u in uids if u))
         if not cleaned:
             return False
-        row = self._conn.execute(
-            """
-            SELECT 1
-            FROM json_each(?) AS target
-            WHERE NOT EXISTS (
-                SELECT 1 FROM ingested_uids u WHERE u.msg_uid = target.value
-            )
-            LIMIT 1
-            """,
-            (json.dumps(cleaned),),
-        ).fetchone()
-        return row is not None
+        for start in range(0, len(cleaned), _SQL_CHUNK):
+            chunk = cleaned[start : start + _SQL_CHUNK]
+            vals_sql = ",".join("(?)" for _ in chunk)
+            row = self._conn.execute(
+                f"""
+                WITH target(uid) AS (VALUES {vals_sql})
+                SELECT 1
+                FROM target t
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM ingested_uids u WHERE u.msg_uid = t.uid
+                )
+                LIMIT 1
+                """,
+                chunk,
+            ).fetchone()
+            if row is not None:
+                return True
+        return False
 
     def _record_ingested_uids(
         self,
@@ -925,6 +945,7 @@ class AuraStore:
         *,
         skip_cursor_check: bool = False,
         commit: bool = True,
+        cfg: Optional[AuraConfig] = None,
     ) -> Optional[TreeNode]:
         """Deterministically ingest one logical user turn as the next ``(0, N)`` leaf.
 
@@ -934,12 +955,12 @@ class AuraStore:
         """
         if not rows:
             return None
-        cfg = self.config()
+        resolved_cfg = cfg if cfg is not None else self.config()
         proj: TurnProjection = project_turn(
             session_id,
             rows,
-            node_max_bytes=cfg.node_max_bytes,
-            anchor_budget=cfg.anchor_budget,
+            node_max_bytes=resolved_cfg.node_max_bytes,
+            anchor_budget=resolved_cfg.anchor_budget,
         )
         if proj.lo_msg_id == 0 and proj.hi_msg_id == 0 and not proj.segments:
             return None
@@ -960,7 +981,12 @@ class AuraStore:
                     # Compaction tail copy or /branch copy: all message_uids already ingested -> no duplicate leaf
                     if not has_new_uids or existing_sid != proj.session_id:
                         if proj.hi_msg_id > 0:
-                            self._set_session_cursor(session_id, proj.hi_msg_id, proj.ts_end)
+                            self._set_session_cursor(
+                                session_id,
+                                proj.hi_msg_id,
+                                proj.ts_end,
+                                last_prompt_row_id=proj.lo_msg_id,
+                            )
                         if commit:
                             self._conn.commit()
                         return None
@@ -979,20 +1005,29 @@ class AuraStore:
                         anchor_index=proj.anchor_index,
                         reduced_summary=None,
                         reduced_source=None,
-                        reduce_due=False,
                     )
                     self._upsert_node(updated, anchor_uid=proj.anchor_uid)
                     self._replace_segments(existing_idx, proj.session_id, proj.segments)
                     self._record_ingested_uids(existing_idx, proj.session_id, proj.row_uids)
-                    self._refresh_ancestors(existing_idx)
+                    self._refresh_ancestors(existing_idx, cfg=resolved_cfg)
                     if proj.hi_msg_id > 0:
-                        self._set_session_cursor(session_id, proj.hi_msg_id, proj.ts_end)
+                        self._set_session_cursor(
+                            session_id,
+                            proj.hi_msg_id,
+                            proj.ts_end,
+                            last_prompt_row_id=existing_lo if existing_lo > 0 else proj.lo_msg_id,
+                        )
                     if commit:
                         self._conn.commit()
                     return updated
             elif uid_list and not self._has_unseen_uids(uid_list):
                 if proj.hi_msg_id > 0:
-                    self._set_session_cursor(session_id, proj.hi_msg_id, proj.ts_end)
+                    self._set_session_cursor(
+                        session_id,
+                        proj.hi_msg_id,
+                        proj.ts_end,
+                        last_prompt_row_id=proj.lo_msg_id,
+                    )
                 if commit:
                     self._conn.commit()
                 return None
@@ -1026,14 +1061,18 @@ class AuraStore:
                         anchor_index=proj.anchor_index,
                         reduced_summary=None,
                         reduced_source=None,
-                        reduce_due=False,
                     )
                     self._upsert_node(updated, anchor_uid=proj.anchor_uid)
                     self._replace_segments(existing_idx, proj.session_id, proj.segments)
                     self._record_ingested_uids(existing_idx, proj.session_id, proj.row_uids)
-                    self._refresh_ancestors(existing_idx)
+                    self._refresh_ancestors(existing_idx, cfg=resolved_cfg)
                     if proj.hi_msg_id > 0:
-                        self._set_session_cursor(session_id, proj.hi_msg_id, proj.ts_end)
+                        self._set_session_cursor(
+                            session_id,
+                            proj.hi_msg_id,
+                            proj.ts_end,
+                            last_prompt_row_id=proj.lo_msg_id,
+                        )
                     if commit:
                         self._conn.commit()
                     return updated
@@ -1053,18 +1092,18 @@ class AuraStore:
                 anchor_index=proj.anchor_index,
                 reduced_summary=None,
                 reduced_source=None,
-                reduce_due=False,
             )
             self._upsert_node(node, anchor_uid=proj.anchor_uid)
             self._insert_segments(leaf_idx, proj.session_id, proj.segments)
             self._record_ingested_uids(leaf_idx, proj.session_id, proj.row_uids)
-            self._set_meta("leaf_count", str(leaf_idx + 1))
-
-            parts = self.get_frontier_parts()
-            parts.append((0, leaf_idx))
-            self._save_frontier_parts(parts)
+            self._append_frontier_leaf(node)
             if proj.hi_msg_id > 0:
-                self._set_session_cursor(session_id, proj.hi_msg_id, proj.ts_end)
+                self._set_session_cursor(
+                    session_id,
+                    proj.hi_msg_id,
+                    proj.ts_end,
+                    last_prompt_row_id=proj.lo_msg_id,
+                )
             if commit:
                 self._conn.commit()
             return node
@@ -1078,9 +1117,9 @@ class AuraStore:
         self._conn.execute("DELETE FROM segments WHERE leaf_idx = ?", (leaf_idx,))
         self._insert_segments(leaf_idx, session_id, segments)
 
-    def _refresh_ancestors(self, leaf_idx: int) -> None:
+    def _refresh_ancestors(self, leaf_idx: int, *, cfg: Optional[AuraConfig] = None) -> None:
         """Recompute deterministic digest/anchor_index on any existing parent nodes covering ``leaf_idx``."""
-        cfg = self.config()
+        resolved_cfg = cfg if cfg is not None else self.config()
         level = 1
         idx = leaf_idx // 2
         while True:
@@ -1096,8 +1135,8 @@ class AuraStore:
                 left.anchor_index,
                 right.display_text,
                 right.anchor_index,
-                node_max_bytes=cfg.node_max_bytes,
-                anchor_budget=cfg.anchor_budget,
+                node_max_bytes=resolved_cfg.node_max_bytes,
+                anchor_budget=resolved_cfg.anchor_budget,
             )
             refreshed = TreeNode(
                 level=level,
@@ -1113,7 +1152,6 @@ class AuraStore:
                 anchor_index=merged_index,
                 reduced_summary=existing.reduced_summary,
                 reduced_source=existing.reduced_source,
-                reduce_due=existing.reduce_due,
             )
             self._upsert_node(refreshed)
             level += 1
@@ -1134,33 +1172,32 @@ class AuraStore:
                     (int(cur.lastrowid), seg.text),
                 )
 
-    def ensure_parent_node(self, level: int, idx: int, *, mark_due: bool = True) -> Optional[TreeNode]:
+    def ensure_parent_node(
+        self,
+        level: int,
+        idx: int,
+        *,
+        cfg: Optional[AuraConfig] = None,
+    ) -> Optional[TreeNode]:
         """Ensure internal node ``(level, idx)`` exists deterministically from its two children."""
         if level <= 0:
             return self.get_node(0, idx)
         with self._lock:
             existing = self.get_node(level, idx)
             if existing is not None:
-                if mark_due and existing.reduced_summary is None and not existing.reduce_due:
-                    self._conn.execute(
-                        "UPDATE nodes SET reduce_due = 1 WHERE level = ? AND idx = ?",
-                        (int(level), int(idx)),
-                    )
-                    existing = self.get_node(level, idx)
                 return existing
-            # Propagate mark_due downward so every newly created intermediate branch under a folded peak is tracked
-            left = self.ensure_parent_node(level - 1, 2 * idx, mark_due=mark_due)
-            right = self.ensure_parent_node(level - 1, 2 * idx + 1, mark_due=mark_due)
+            resolved_cfg = cfg if cfg is not None else self.config()
+            left = self.ensure_parent_node(level - 1, 2 * idx, cfg=resolved_cfg)
+            right = self.ensure_parent_node(level - 1, 2 * idx + 1, cfg=resolved_cfg)
             if left is None or right is None:
                 return None
-            cfg = self.config()
             merged_text, merged_index = merge_nodes(
                 left.display_text,
                 left.anchor_index,
                 right.display_text,
                 right.anchor_index,
-                node_max_bytes=cfg.node_max_bytes,
-                anchor_budget=cfg.anchor_budget,
+                node_max_bytes=resolved_cfg.node_max_bytes,
+                anchor_budget=resolved_cfg.anchor_budget,
             )
             parent = TreeNode(
                 level=level,
@@ -1176,102 +1213,239 @@ class AuraStore:
                 anchor_index=merged_index,
                 reduced_summary=None,
                 reduced_source=None,
-                reduce_due=mark_due,
             )
             self._upsert_node(parent)
             return self.get_node(level, idx)
 
     def get_frontier_nodes(self) -> list[TreeNode]:
-        """Fetch all active frontier ``TreeNode``s in exact ``frontier_parts`` order in ONE ``json_each`` JOIN."""
+        """Fetch all active frontier ``TreeNode``s in exact ``lo_leaf`` order via a direct indexed JOIN."""
         with self._lock:
             rows = self._conn.execute(
-                """
-                SELECT n.level, n.idx, n.lo_leaf, n.hi_leaf, n.session_id, n.lo_msg_id, n.hi_msg_id,
-                       n.ts_start, n.ts_end, n.digest, n.anchor_index_json, n.reduced_summary, n.reduced_source, n.reduce_due
-                FROM meta, json_each(meta.value) AS fp
-                JOIN nodes n
-                  ON n.level = CAST(json_extract(fp.value, '$[0]') AS INTEGER)
-                 AND n.idx = CAST(json_extract(fp.value, '$[1]') AS INTEGER)
-                WHERE meta.key = 'frontier_parts'
-                ORDER BY CAST(fp.key AS INTEGER) ASC
+                f"""
+                SELECT {_NODE_COLS_N}
+                FROM frontier f
+                JOIN nodes n ON n.level = f.level AND n.idx = f.idx
+                ORDER BY f.lo_leaf ASC
                 """
             ).fetchall()
-            return [self._row_to_node(r) for r in rows]
+            return self._rows_to_nodes(rows)
 
     def _get_leaves_range(self, lo_leaf: int, hi_leaf: int) -> list[TreeNode]:
         """Fetch leaf nodes in ``[lo_leaf, hi_leaf]`` inclusive in ONE index range scan."""
         rows = self._conn.execute(
-            """
-            SELECT level, idx, lo_leaf, hi_leaf, session_id, lo_msg_id, hi_msg_id,
-                   ts_start, ts_end, digest, anchor_index_json, reduced_summary, reduced_source, reduce_due
+            f"""
+            SELECT {_NODE_COLS}
             FROM nodes
             WHERE level = 0 AND idx BETWEEN ? AND ?
             ORDER BY idx ASC
             """,
             (int(lo_leaf), int(hi_leaf)),
         ).fetchall()
-        return [self._row_to_node(r) for r in rows]
+        return self._rows_to_nodes(rows)
 
     def _get_nodes_for_parts(self, parts: Sequence[tuple[int, int]]) -> list[TreeNode]:
-        """Bulk-fetch an ordered list of ``(level, idx)`` node pairs in ONE ``json_each`` JOIN."""
+        """Bulk-fetch an ordered list of ``(level, idx)`` node pairs via native SQLite ``VALUES`` CTE (zero JSON)."""
         if not parts:
             return []
-        rows = self._conn.execute(
-            """
-            SELECT n.level, n.idx, n.lo_leaf, n.hi_leaf, n.session_id, n.lo_msg_id, n.hi_msg_id,
-                   n.ts_start, n.ts_end, n.digest, n.anchor_index_json, n.reduced_summary, n.reduced_source, n.reduce_due
-            FROM json_each(?) AS fp
-            JOIN nodes n
-              ON n.level = CAST(json_extract(fp.value, '$[0]') AS INTEGER)
-             AND n.idx = CAST(json_extract(fp.value, '$[1]') AS INTEGER)
-            ORDER BY CAST(fp.key AS INTEGER) ASC
-            """,
-            (json.dumps([[int(lvl), int(i)] for lvl, i in parts]),),
-        ).fetchall()
-        return [self._row_to_node(r) for r in rows]
+        out_rows: list[tuple[Any, ...]] = []
+        chunk_size = _SQL_CHUNK // 2  # 3 params per tuple (ord, level, idx) -> <= 675 vars
+        for start in range(0, len(parts), chunk_size):
+            chunk = parts[start : start + chunk_size]
+            vals_sql = ",".join("(?, ?, ?)" for _ in chunk)
+            params: list[int] = []
+            for ord_i, (lvl, i) in enumerate(chunk):
+                params.extend((ord_i, int(lvl), int(i)))
+            rows = self._conn.execute(
+                f"""
+                WITH fp(ord, level, idx) AS (VALUES {vals_sql})
+                SELECT {_NODE_COLS_N}
+                FROM fp
+                JOIN nodes n ON n.level = fp.level AND n.idx = fp.idx
+                ORDER BY fp.ord ASC
+                """,
+                params,
+            ).fetchall()
+            out_rows.extend(rows)
+        return self._rows_to_nodes(out_rows)
 
-    def fold_frontier(self, *, context_length: int = 0) -> list[TreeNode]:
-        """Fold oldest mergeable sibling pairs in ``frontier_parts`` when over ``frontier_high_bytes``.
+    def _fold_parts_due(
+        self,
+        parts: list[tuple[int, int]],
+        sizes: dict[tuple[int, int], int],
+        *,
+        total_bytes: int,
+        target_bytes: int,
+        span_end: int,
+        cfg: Optional[AuraConfig] = None,
+    ) -> tuple[list[tuple[int, int]], int, list[TreeNode], list[tuple[int, int]], list[tuple[int, int]]]:
+        """Fold aligned sibling pairs by scale-invariant due score down to ``target_bytes``.
 
-        Returns newly folded parent nodes (eligible for ``aura_reduce`` or ``aux_summary``).
+        Priority maximizes ``d(l, i) = ((T + 1) - i * 2^l) / 2^l = (T + 1) / 2^l - i``
+        (``T = span_end``, ties broken oldest-first by slot index) — the unique dimensionless
+        (``gamma* = 1``), last-leaf-anchored (``mu* = 1``) Euler-Lagrange optimum for
+        scale-invariant ``1 / age`` resolution, executed in ``O(n log n)`` via Python's
+        C implicit binary array heap (``heapq``) over linked neighbor indices.
         """
-        cfg = self.config()
-        high = cfg.effective_frontier_high(context_length)
-        target = max(2_048, int(high * cfg.frontier_low_ratio))
+        n = len(parts)
+        if n < 2 or total_bytes <= target_bytes:
+            return parts, total_bytes, [], [], []
 
+        resolved_cfg = cfg if cfg is not None else self.config()
+        view: list[Optional[tuple[int, int]]] = list(parts)
+        nxt = [k + 1 for k in range(n)]
+        prv = [k - 1 for k in range(n)]
+        heap: list[tuple[float, int, tuple[int, int], tuple[int, int]]] = []
         newly_folded: list[TreeNode] = []
+
+        def make_entry(k: int) -> Optional[tuple[float, int, tuple[int, int], tuple[int, int]]]:
+            if k < 0 or k >= n:
+                return None
+            j = nxt[k]
+            if j >= n:
+                return None
+            a = view[k]
+            b = view[j]
+            if a is None or b is None:
+                return None
+            l1, i1 = a
+            l2, i2 = b
+            if l1 != l2 or (i1 & 1) != 0 or i2 != i1 + 1:
+                return None
+            # Exact power-of-two IEEE-754 division (bit-exact for span_end < 2^52):
+            # d(l, i) = (T + 1) / 2^l - i = ((T + 1) - (i << l)) / (1 << l)
+            due = ((span_end + 1) - (i1 << l1)) / float(1 << l1)
+            return (-due, k, a, b)
+
+        # Build the implicit binary array heap in O(n) C time via heapq.heapify
+        heap = [entry for k in range(n - 1) if (entry := make_entry(k)) is not None]
+        heapq.heapify(heap)
+
+        def offer(k: int) -> None:
+            entry = make_entry(k)
+            if entry is not None:
+                heapq.heappush(heap, entry)
+
+        while heap and total_bytes > target_bytes:
+            _, k, a, b = heapq.heappop(heap)
+            j = nxt[k]
+            if j >= n or view[k] != a or view[j] != b:
+                continue
+            l1, i1 = a
+            parent = self.ensure_parent_node(l1 + 1, i1 >> 1, cfg=resolved_cfg)
+            if parent is None:
+                continue
+            p_key = (parent.level, parent.idx)
+            p_bytes = parent.line_bytes()
+            total_bytes = total_bytes - sizes.get(a, 0) - sizes.get(b, 0) + p_bytes
+            sizes[p_key] = p_bytes
+            view[k] = p_key
+            view[j] = None
+            nj = nxt[j]
+            nxt[k] = nj
+            if nj < n:
+                prv[nj] = k
+            if parent.reduced_summary is None:
+                newly_folded.append(parent)
+            offer(prv[k])
+            offer(k)
+
+        out: list[tuple[int, int]] = []
+        removed: list[tuple[int, int]] = []
+        added: list[tuple[int, int]] = []
+        for orig, cur in zip(parts, view):
+            if cur is not None:
+                out.append(cur)
+            if cur != orig:
+                removed.append(orig)
+                if cur is not None:
+                    added.append(cur)
+        return out, total_bytes, newly_folded, removed, added
+
+    def fold_frontier(self, *, context_length: int = 0, cfg: Optional[AuraConfig] = None) -> list[TreeNode]:
+        """Fold most-due aligned sibling pairs in ``frontier`` when over ``frontier_high_bytes``.
+
+        O(1) SQL aggregate fast-path (zero node fetches or string formatting on turns below ``high``).
+        When folding fires, applies only the minimal delta (removed children / inserted parents) to
+        ``frontier`` using ``d(l, i) = (T + 1) / 2^l - i`` down to ``frontier_low_ratio * high``.
+        """
+        resolved_cfg = cfg if cfg is not None else self.config()
+        high = resolved_cfg.effective_frontier_high(context_length)
+        target = max(2 * resolved_cfg.node_max_bytes, int(high * resolved_cfg.frontier_low_ratio))
+
         with self._lock:
-            nodes = self.get_frontier_nodes()
-            if len(nodes) < 2:
-                return newly_folded
-            parts: list[tuple[int, int]] = [(n.level, n.idx) for n in nodes]
-            sizes: dict[tuple[int, int], int] = {(n.level, n.idx): n.line_bytes() for n in nodes}
+            row = self._conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(line_bytes), 0), COALESCE(MAX(hi_leaf), -1) FROM frontier"
+            ).fetchone()
+            cnt = int(row[0] or 0) if row is not None else 0
+            total_bytes = int(row[1] or 0) if row is not None else 0
+            max_hi = int(row[2] if row is not None and row[2] is not None else -1)
+            if cnt < 2 or total_bytes <= high or max_hi < 0:
+                return []
+
+            f_rows = self._conn.execute(
+                "SELECT level, idx, line_bytes FROM frontier ORDER BY lo_leaf ASC"
+            ).fetchall()
+            orig_parts: list[tuple[int, int]] = [(int(r[0]), int(r[1])) for r in f_rows]
+            sizes: dict[tuple[int, int], int] = {(int(r[0]), int(r[1])): int(r[2]) for r in f_rows}
+
+            _, _, newly_folded, removed, added = self._fold_parts_due(
+                orig_parts,
+                sizes,
+                total_bytes=total_bytes,
+                target_bytes=target,
+                span_end=max_hi + 1,
+                cfg=resolved_cfg,
+            )
+            if removed or added:
+                if removed:
+                    self._conn.executemany(
+                        "DELETE FROM frontier WHERE level = ? AND idx = ?",
+                        removed,
+                    )
+                if added:
+                    self._conn.executemany(
+                        "INSERT INTO frontier(lo_leaf, hi_leaf, level, idx, line_bytes) VALUES (?, ?, ?, ?, ?)",
+                        [
+                            (idx << lvl, ((idx + 1) << lvl) - 1, lvl, idx, sizes[(lvl, idx)])
+                            for lvl, idx in added
+                        ],
+                    )
+                self._conn.commit()
+        return newly_folded
+
+    def rebalance_frontier(self, *, context_length: int = 0, cfg: Optional[AuraConfig] = None) -> list[TreeNode]:
+        """Non-destructively rebuild ``frontier`` from leaves ``[0..leaf_count-1]`` using due-score folding.
+
+        Preserves every existing node and ``reduced_summary`` in ``nodes`` (including cached
+        higher-level ancestors for future reuse when the tree grows back into them).
+        """
+        resolved_cfg = cfg if cfg is not None else self.config()
+        high = resolved_cfg.effective_frontier_high(context_length)
+        target = max(2 * resolved_cfg.node_max_bytes, int(high * resolved_cfg.frontier_low_ratio))
+
+        with self._lock:
+            total = self.leaf_count
+            if total == 0:
+                self._save_frontier_parts([])
+                self._conn.commit()
+                return []
+            leaves = self._get_leaves_range(0, total - 1)
+            if not leaves:
+                return []
+            parts: list[tuple[int, int]] = [(n.level, n.idx) for n in leaves]
+            sizes: dict[tuple[int, int], int] = {(n.level, n.idx): n.line_bytes() for n in leaves}
             total_bytes = sum(sizes.values())
-            if total_bytes <= high:
-                return newly_folded
-
-            while total_bytes > target:
-                merged_any = False
-                for pos in range(len(parts) - 1):
-                    l1, i1 = parts[pos]
-                    l2, i2 = parts[pos + 1]
-                    if l1 == l2 and (i1 % 2 == 0) and i2 == i1 + 1:
-                        parent = self.ensure_parent_node(l1 + 1, i1 // 2, mark_due=True)
-                        if parent is None:
-                            continue
-                        p_key = (parent.level, parent.idx)
-                        p_bytes = parent.line_bytes()
-                        total_bytes = total_bytes - sizes.get((l1, i1), 0) - sizes.get((l2, i2), 0) + p_bytes
-                        sizes[p_key] = p_bytes
-                        parts[pos : pos + 2] = [p_key]
-                        if parent.reduced_summary is None:
-                            newly_folded.append(parent)
-                        merged_any = True
-                        break
-                if not merged_any:
-                    break
-
-            self._save_frontier_parts(parts)
+            newly_folded: list[TreeNode] = []
+            if total_bytes > high:
+                parts, _, newly_folded, _, _ = self._fold_parts_due(
+                    parts,
+                    sizes,
+                    total_bytes=total_bytes,
+                    target_bytes=target,
+                    span_end=total,
+                    cfg=resolved_cfg,
+                )
+            self._save_frontier_parts(parts, sizes=sizes)
             self._conn.commit()
         return newly_folded
 
@@ -1290,53 +1464,88 @@ class AuraStore:
             cur += 1 << lvl
         return out
 
-    def _fit_span_parts(self, lo_leaf: int, hi_leaf: int, max_bytes: int) -> list[TreeNode]:
-        """Build a gap-free frontier strictly covering ``[lo_leaf, hi_leaf]`` within ``max_bytes``."""
+    def _fit_span_parts(
+        self,
+        lo_leaf: int,
+        hi_leaf: int,
+        max_bytes: int,
+        *,
+        cfg: Optional[AuraConfig] = None,
+    ) -> list[TreeNode]:
+        """Build a gap-free due-score frontier strictly covering ``[lo_leaf, hi_leaf]`` within ``max_bytes``.
+
+        Seeds incrementally from existing ``frontier`` rows overlapping ``[lo_leaf, hi_leaf]``
+        (decomposing only 0-2 straddling boundary nodes via ``_dyadic_cover``) so already-folded
+        branches are reused directly rather than re-folded from raw leaves.
+        """
         if hi_leaf < lo_leaf or lo_leaf < 0:
             return []
+        resolved_cfg = cfg if cfg is not None else self.config()
         with self._lock:
-            valid_nodes = self._get_leaves_range(lo_leaf, hi_leaf)
-            if not valid_nodes:
-                return []
-            parts: list[tuple[int, int]] = [(n.level, n.idx) for n in valid_nodes]
-            sizes: dict[tuple[int, int], int] = {(n.level, n.idx): n.line_bytes() for n in valid_nodes}
-            total_bytes = sum(sizes.values())
+            f_rows = self._conn.execute(
+                """
+                SELECT lo_leaf, hi_leaf, level, idx, line_bytes
+                FROM frontier
+                WHERE hi_leaf >= ? AND lo_leaf <= ?
+                ORDER BY lo_leaf ASC
+                """,
+                (int(lo_leaf), int(hi_leaf)),
+            ).fetchall()
+            if f_rows:
+                parts: list[tuple[int, int]] = []
+                sizes: dict[tuple[int, int], int] = {}
+                boundary_parts: list[tuple[int, int]] = []
+                for f_lo, f_hi, f_lvl, f_idx, f_bytes in f_rows:
+                    f_lo_i, f_hi_i, f_lvl_i, f_idx_i = int(f_lo), int(f_hi), int(f_lvl), int(f_idx)
+                    if f_lo_i >= lo_leaf and f_hi_i <= hi_leaf:
+                        pk = (f_lvl_i, f_idx_i)
+                        parts.append(pk)
+                        sizes[pk] = int(f_bytes)
+                    else:
+                        sub = self._dyadic_cover(max(f_lo_i, lo_leaf), min(f_hi_i, hi_leaf))
+                        parts.extend(sub)
+                        boundary_parts.extend(sub)
+                if boundary_parts:
+                    for b_lvl, b_idx in boundary_parts:
+                        if b_lvl > 0:
+                            self.ensure_parent_node(b_lvl, b_idx, cfg=resolved_cfg)
+                    for bn in self._get_nodes_for_parts(boundary_parts):
+                        sizes[(bn.level, bn.idx)] = bn.line_bytes()
+            else:
+                valid_nodes = self._get_leaves_range(lo_leaf, hi_leaf)
+                if not valid_nodes:
+                    return []
+                parts = [(n.level, n.idx) for n in valid_nodes]
+                sizes = {(n.level, n.idx): n.line_bytes() for n in valid_nodes}
 
-            cfg = self.config()
-            target = max(2_048, int(max_bytes * cfg.frontier_low_ratio))
+            if not parts:
+                return []
+            total_bytes = sum(sizes.get(p, 0) for p in parts)
+            target = max(2 * resolved_cfg.node_max_bytes, int(max_bytes * resolved_cfg.frontier_low_ratio))
 
             if total_bytes > max_bytes:
-                while total_bytes > target:
-                    merged_any = False
-                    for pos in range(len(parts) - 1):
-                        l1, i1 = parts[pos]
-                        l2, i2 = parts[pos + 1]
-                        if l1 == l2 and (i1 % 2 == 0) and i2 == i1 + 1:
-                            parent = self.ensure_parent_node(l1 + 1, i1 // 2, mark_due=True)
-                            if parent is None:
-                                continue
-                            p_key = (parent.level, parent.idx)
-                            p_bytes = parent.line_bytes()
-                            total_bytes = total_bytes - sizes.get((l1, i1), 0) - sizes.get((l2, i2), 0) + p_bytes
-                            sizes[p_key] = p_bytes
-                            parts[pos : pos + 2] = [p_key]
-                            merged_any = True
-                            break
-                    if not merged_any:
-                        # Try maximal dyadic cover if odd leading leaf prevented lower pairs
-                        dyadic = self._dyadic_cover(lo_leaf, hi_leaf)
-                        if dyadic != parts:
-                            for lvl, idx in dyadic:
-                                if lvl > 0:
-                                    self.ensure_parent_node(lvl, idx, mark_due=True)
-                            parts = dyadic
-                        break
+                parts, total_bytes, _, _, _ = self._fold_parts_due(
+                    parts,
+                    sizes,
+                    total_bytes=total_bytes,
+                    target_bytes=target,
+                    span_end=hi_leaf + 1,
+                    cfg=resolved_cfg,
+                )
+                if total_bytes > target:
+                    # Fallback to maximal aligned dyadic cover if odd span boundary left residual bytes
+                    dyadic = self._dyadic_cover(lo_leaf, hi_leaf)
+                    if dyadic != parts:
+                        for lvl, idx in dyadic:
+                            if lvl > 0:
+                                self.ensure_parent_node(lvl, idx, cfg=resolved_cfg)
+                        parts = dyadic
 
             self._conn.commit()
             return self._get_nodes_for_parts(parts)
 
     def _project_frontier_prefix(self, hi_leaf: int) -> list[TreeNode]:
-        """Pure read-only projection of the current ``frontier_parts`` onto ``[0..hi_leaf]`` inclusive.
+        """Pure read-only SQLite range projection of ``frontier`` onto ``[0..hi_leaf]`` inclusive.
 
         Preserves exact node alignment (and therefore byte-identical rendering) with Turn 1
         whenever ``[0..hi_leaf]`` has not folded, decomposes any single node straddling
@@ -1345,17 +1554,24 @@ class AuraStore:
         """
         if hi_leaf < 0:
             return []
-        frontier = self.get_frontier_nodes()
-        if not frontier:
+        rows = self._conn.execute(
+            f"""
+            SELECT {_NODE_COLS_N}
+            FROM frontier f
+            JOIN nodes n ON n.level = f.level AND n.idx = f.idx
+            WHERE f.lo_leaf <= ?
+            ORDER BY f.lo_leaf ASC
+            """,
+            (int(hi_leaf),),
+        ).fetchall()
+        if not rows:
             return []
+        nodes = self._rows_to_nodes(rows)
         out: list[TreeNode] = []
-        for node in frontier:
-            if node.lo_leaf > hi_leaf:
-                break
+        for node in nodes:
             if node.hi_leaf <= hi_leaf:
                 out.append(node)
                 continue
-            # Single node straddling hi_leaf: decompose strictly within [node.lo_leaf..hi_leaf] using existing nodes
             dyadic = self._dyadic_cover(node.lo_leaf, hi_leaf)
             out.extend(self._get_nodes_for_parts(dyadic))
             break
@@ -1385,10 +1601,10 @@ class AuraStore:
             if lo_leaf == 0 and read_only:
                 nodes = self._project_frontier_prefix(end)
             elif lo_leaf == 0 and end == total - 1:
-                self.fold_frontier(context_length=context_length)
+                self.fold_frontier(context_length=context_length, cfg=cfg)
                 nodes = self.get_frontier_nodes()
             else:
-                nodes = self._fit_span_parts(lo_leaf, end, budget)
+                nodes = self._fit_span_parts(lo_leaf, end, budget, cfg=cfg)
 
             if not nodes:
                 return ""
@@ -1406,14 +1622,59 @@ class AuraStore:
             kept = list(reversed(kept_rev))
 
             if include_reduce_hint and not cfg.aux_summary:
-                due = [n for n in nodes if n.reduce_due and n.reduced_summary is None and n.level >= 1]
-                if due:
-                    oldest_due = due[0]
+                ready_node = self._first_ready_reduction_under([(n.level, n.idx) for n in nodes if n.level >= 1])
+                if ready_node is not None:
                     kept.append(
-                        f"[reduction due: call aura_reduce(level={oldest_due.level}, idx={oldest_due.idx}, summary=...) "
-                        f"to write a concise summary line for turns {oldest_due.lo_leaf}..{oldest_due.hi_leaf}]"
+                        f"[reduction due: call aura_reduce(level={ready_node.level}, idx={ready_node.idx}, summary=...) "
+                        f"to write a concise summary line for turns {ready_node.lo_leaf}..{ready_node.hi_leaf}]"
                     )
             return "\n".join(kept)
+
+    def _first_ready_reduction_under(self, parts: Sequence[tuple[int, int]]) -> Optional[TreeNode]:
+        """Return the lowest-level ready unreduced node strictly under ``parts`` via native ``VALUES`` CTE."""
+        branch_parts = [(int(lvl), int(i)) for lvl, i in parts if int(lvl) >= 1]
+        if not branch_parts:
+            return None
+        best_row: Optional[tuple[Any, ...]] = None
+        for start in range(0, len(branch_parts), _SQL_CHUNK):
+            chunk = branch_parts[start : start + _SQL_CHUNK]
+            vals_sql = ",".join("(?, ?)" for _ in chunk)
+            params: list[int] = []
+            for lvl, i in chunk:
+                params.extend((lvl, i))
+            row = self._conn.execute(
+                f"""
+                WITH RECURSIVE subtree(level, idx) AS (
+                    VALUES {vals_sql}
+                    UNION
+                    SELECT s.level - 1, 2 * s.idx
+                    FROM subtree s
+                    JOIN nodes p ON p.level = s.level AND p.idx = s.idx
+                    WHERE s.level > 1 AND p.reduced_summary IS NULL
+                    UNION
+                    SELECT s.level - 1, 2 * s.idx + 1
+                    FROM subtree s
+                    JOIN nodes p ON p.level = s.level AND p.idx = s.idx
+                    WHERE s.level > 1 AND p.reduced_summary IS NULL
+                )
+                SELECT {_NODE_COLS_N}
+                FROM subtree s
+                JOIN nodes n ON n.level = s.level AND n.idx = s.idx
+                LEFT JOIN nodes lc ON lc.level = n.level - 1 AND lc.idx = 2 * n.idx
+                LEFT JOIN nodes rc ON rc.level = n.level - 1 AND rc.idx = 2 * n.idx + 1
+                WHERE n.reduced_summary IS NULL
+                  AND (
+                      n.level = 1
+                      OR (lc.reduced_summary IS NOT NULL AND rc.reduced_summary IS NOT NULL)
+                  )
+                ORDER BY n.level ASC, n.idx ASC
+                LIMIT 1
+                """,
+                params,
+            ).fetchone()
+            if row is not None and (best_row is None or (int(row[0]), int(row[1])) < (int(best_row[0]), int(best_row[1]))):
+                best_row = row
+        return self._row_to_node(best_row) if best_row is not None else None
 
     # -- Reduction updates (main > aux > det) ---------------------------------
 
@@ -1427,9 +1688,8 @@ class AuraStore:
         with self._lock:
             rows = self._conn.execute(
                 _UNREDUCED_FRONTIER_SUBTREE_CTE
-                + """
-                SELECT n.level, n.idx, n.lo_leaf, n.hi_leaf, n.session_id, n.lo_msg_id, n.hi_msg_id,
-                       n.ts_start, n.ts_end, n.digest, n.anchor_index_json, n.reduced_summary, n.reduced_source, n.reduce_due
+                + f"""
+                SELECT {_NODE_COLS_N}
                 FROM subtree s
                 JOIN nodes n ON n.level = s.level AND n.idx = s.idx
                 LEFT JOIN nodes lc ON lc.level = n.level - 1 AND lc.idx = 2 * n.idx
@@ -1444,7 +1704,7 @@ class AuraStore:
                 """,
                 (max(1, int(limit)),),
             ).fetchall()
-            return [self._row_to_node(r) for r in rows]
+            return self._rows_to_nodes(rows)
 
     def list_frontier_reductions_due(self, *, limit: int = 8) -> list[TreeNode]:
         """Return folded branch nodes currently on the active frontier awaiting reduction."""
@@ -1464,21 +1724,6 @@ class AuraStore:
             ).fetchone()
             return int(row[0]) if row is not None else 0
 
-    def list_reductions_due(self, *, limit: int = 8) -> list[TreeNode]:
-        with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT level, idx, lo_leaf, hi_leaf, session_id, lo_msg_id, hi_msg_id,
-                       ts_start, ts_end, digest, anchor_index_json, reduced_summary, reduced_source, reduce_due
-                FROM nodes
-                WHERE reduce_due = 1 AND level >= 1 AND reduced_summary IS NULL
-                ORDER BY level ASC, idx ASC
-                LIMIT ?
-                """,
-                (int(limit),),
-            ).fetchall()
-            return [self._row_to_node(r) for r in rows]
-
     def apply_reduction(self, level: int, idx: int, summary: str, *, source: str = "main") -> dict[str, Any]:
         """Attach or upgrade a node's ``reduced_summary`` while keeping deterministic ``anchor_index`` immutable."""
         if level < 1:
@@ -1493,7 +1738,7 @@ class AuraStore:
         with self._lock:
             node = self.get_node(level, idx)
             if node is None:
-                node = self.ensure_parent_node(level, idx, mark_due=False)
+                node = self.ensure_parent_node(level, idx, cfg=cfg)
             if node is None:
                 return {"ok": False, "error": f"node L{level}:{idx} does not exist"}
             # Precedence invariant: main > aux > det
@@ -1504,12 +1749,13 @@ class AuraStore:
                     "reason": "main-model summary already present; aux never overwrites main",
                 }
             self._conn.execute(
-                "UPDATE nodes SET reduced_summary = ?, reduced_source = ?, reduce_due = 0 WHERE level = ? AND idx = ?",
+                "UPDATE nodes SET reduced_summary = ?, reduced_source = ? WHERE level = ? AND idx = ?",
                 (cleaned, source, int(level), int(idx)),
             )
             updated = self.get_node(level, idx)
             if updated is not None:
                 self._sync_node_fts(updated)
+                self._update_frontier_line_bytes(updated)
             self._conn.commit()
             return {
                 "ok": True,
@@ -1542,7 +1788,7 @@ class AuraStore:
         with self._lock:
             node = self.get_node(level, idx)
             if node is None and level > 0:
-                node = self.ensure_parent_node(level, idx, mark_due=False)
+                node = self.ensure_parent_node(level, idx, cfg=cfg)
             if node is None:
                 return {"ok": False, "error": f"node L{level}:{idx} not found"}
 
@@ -1557,7 +1803,7 @@ class AuraStore:
                     else [
                         c
                         for c_idx in range(start_idx, end_idx)
-                        if (c := self.ensure_parent_node(target_level, c_idx, mark_due=False)) is not None
+                        if (c := self.ensure_parent_node(target_level, c_idx, cfg=cfg)) is not None
                     ]
                 )
                 children = [
@@ -1755,21 +2001,9 @@ class AuraStore:
 
     # -- Role-tagged, subtree-scoped Porter FTS5 + regex recall ---------------
 
-    def _covering_frontier_map(self) -> list[tuple[int, int, int, int]]:
-        """List of ``(lo_leaf, hi_leaf, fl, fi)`` for the current frontier."""
-        out: list[tuple[int, int, int, int]] = []
-        for fl, fi in self.get_frontier_parts():
-            span = 1 << fl
-            lo = fi * span
-            hi = lo + span - 1
-            out.append((lo, hi, fl, fi))
-        return out
-
-    def _find_covering(self, leaf_idx: int, cover_map: Sequence[tuple[int, int, int, int]]) -> Optional[str]:
-        for lo, hi, fl, fi in cover_map:
-            if lo <= leaf_idx <= hi:
-                return f"L{fl}:{fi}"
-        return None
+    @staticmethod
+    def _fmt_frontier(fl: Any, fi: Any) -> Optional[str]:
+        return f"L{int(fl)}:{int(fi)}" if fl is not None and fi is not None else None
 
     def recall(
         self,
@@ -1783,8 +2017,8 @@ class AuraStore:
     ) -> dict[str, Any]:
         """Search Aura's Porter-FTS5, regex, or exact anchor_index with optional subtree scope & role filter.
 
-        Returns hits tagged with their covering frontier node ``L<fl>:<fi>``,
-        exact coordinates, role, date, and ``(session_id, msg_id)``.
+        Returns hits tagged with their covering frontier node ``L<fl>:<fi>`` (resolved directly in
+        SQLite via ``LEFT JOIN frontier``), exact coordinates, role, date, and ``(session_id, msg_id)``.
         """
         q = (query or "").strip()
         if not q:
@@ -1808,19 +2042,18 @@ class AuraStore:
             return {"ok": False, "error": f"invalid role filter: {role!r}"}
 
         with self._lock:
-            cover_map = self._covering_frontier_map()
             hits: list[dict[str, Any]] = []
 
             if norm_mode == "anchor":
-                hits = self._recall_anchor(q, scope_lo, scope_hi, lim, cover_map)
+                hits = self._recall_anchor(q, scope_lo, scope_hi, lim)
             elif norm_mode == "regex":
                 try:
                     rx = re.compile(q, re.IGNORECASE)
                 except re.error as exc:
                     return {"ok": False, "error": f"invalid regex: {exc}"}
-                hits = self._recall_regex(rx, scope_lo, scope_hi, norm_role, lim, cover_map)
+                hits = self._recall_regex(rx, scope_lo, scope_hi, norm_role, lim)
             else:
-                hits = self._recall_fts(q, scope_lo, scope_hi, norm_role, lim, cover_map)
+                hits = self._recall_fts(q, scope_lo, scope_hi, norm_role, lim)
 
             return {
                 "ok": True,
@@ -1837,58 +2070,59 @@ class AuraStore:
         scope_lo: Optional[int],
         scope_hi: Optional[int],
         limit: int,
-        cover_map: Sequence[tuple[int, int, int, int]],
         *,
         tokens: Optional[Sequence[str]] = None,
     ) -> list[dict[str, Any]]:
-        """Exact/substring match over structured ``anchor_index`` fields inside SQLite via ``json_each`` CTE."""
+        """Exact/substring match over normalized ``node_anchors`` inside SQLite (zero JSON)."""
         raw_tokens = list(tokens) if tokens is not None else [t for t in re.split(r"\s+", query.strip()) if t]
         needles = list(dict.fromkeys(t.lower() for t in raw_tokens if t))
         if not needles:
             return []
-        node_where = ["n.level = 0", "json_valid(n.anchor_index_json)"]
+        where = [
+            "a.level = 0",
+            "a.kind IN ('anchors', 'files', 'spills', 'errors')",
+        ]
         params: list[Any] = []
         if scope_lo is not None and scope_hi is not None:
-            node_where.append("n.idx BETWEEN ? AND ?")
+            where.append("a.idx BETWEEN ? AND ?")
             params.extend([scope_lo, scope_hi])
-        any_pred = " OR ".join("instr(lower(val), ?) > 0" for _ in needles)
+        any_pred = " OR ".join("instr(a.value_lc, ?) > 0" for _ in needles)
         params.extend(needles)
-        having_pred = " AND ".join("MAX(instr(lower(val), ?) > 0) = 1" for _ in needles)
+        having_pred = " AND ".join("MAX(instr(value_lc, ?) > 0) = 1" for _ in needles)
         params.extend(needles)
         params.append(limit)
         sql = f"""
-            WITH leaf_items AS (
-                SELECT n.idx, n.lo_leaf, n.session_id, n.lo_msg_id, n.ts_start,
-                       n.digest, n.reduced_summary, CAST(j.value AS TEXT) AS val
-                FROM nodes n,
-                     json_each(n.anchor_index_json) AS field,
-                     json_each(field.value) AS j
-                WHERE {' AND '.join(node_where)}
-                  AND field.key IN ('anchors', 'files', 'spills', 'errors')
-                  AND json_type(field.value) = 'array'
+            WITH matched_items AS (
+                SELECT a.idx, a.value, a.value_lc
+                FROM node_anchors a
+                WHERE {' AND '.join(where)}
+                  AND ({any_pred})
             ),
-            matched_items AS (
-                SELECT idx, lo_leaf, session_id, lo_msg_id, ts_start, digest, reduced_summary, val
-                FROM leaf_items
-                WHERE ({any_pred})
+            grouped AS (
+                SELECT idx
+                FROM matched_items
+                GROUP BY idx
+                HAVING {having_pred}
+                ORDER BY idx DESC
+                LIMIT ?
             )
-            SELECT idx, lo_leaf, session_id, lo_msg_id, ts_start, digest, reduced_summary,
-                   json_group_array(DISTINCT val) AS matched_json
-            FROM matched_items
-            GROUP BY idx
-            HAVING {having_pred}
-            ORDER BY idx DESC
-            LIMIT ?
+            SELECT n.idx, n.lo_leaf, n.session_id, n.lo_msg_id, n.ts_start,
+                   n.digest, n.reduced_summary, f.level, f.idx,
+                   (
+                       SELECT GROUP_CONCAT(val, char(31))
+                       FROM (SELECT DISTINCT value AS val FROM matched_items mi WHERE mi.idx = g.idx LIMIT 6)
+                   ) AS matched_vals
+            FROM grouped g
+            JOIN nodes n ON n.level = 0 AND n.idx = g.idx
+            LEFT JOIN frontier f ON n.lo_leaf BETWEEN f.lo_leaf AND f.hi_leaf
+            ORDER BY n.idx DESC
         """
         hits: list[dict[str, Any]] = []
-        for i, lo_l, sid, lo_m, ts_s, dig, red_s, matched_json in self._conn.execute(sql, params):
-            try:
-                matched = [str(x) for x in json.loads(matched_json or "[]")]
-            except Exception:
-                matched = []
+        for i, lo_l, sid, lo_m, ts_s, dig, red_s, fl, fi, matched_vals in self._conn.execute(sql, params):
+            matched = [s for s in str(matched_vals or "").split("\x1f") if s]
             hits.append({
                 "kind": "anchor",
-                "frontier_node": self._find_covering(int(lo_l), cover_map),
+                "frontier_node": self._fmt_frontier(fl, fi),
                 "leaf": f"L0:{int(i)}",
                 "leaf_idx": int(i),
                 "role": "anchor",
@@ -1901,15 +2135,11 @@ class AuraStore:
             })
         return hits
 
-    def _format_node_hit(
-        self,
-        nr: tuple[Any, ...],
-        cover_map: Sequence[tuple[int, int, int, int]],
-    ) -> dict[str, Any]:
-        lvl, i, lo_l, hi_l, sid, lo_m, ts_s, dig, red_s = nr
+    def _format_node_hit(self, nr: tuple[Any, ...]) -> dict[str, Any]:
+        lvl, i, lo_l, hi_l, sid, lo_m, ts_s, dig, red_s, fl, fi = nr
         return {
             "kind": "node",
-            "frontier_node": self._find_covering(int(lo_l), cover_map),
+            "frontier_node": self._fmt_frontier(fl, fi),
             "node": f"L{int(lvl)}:{int(i)}",
             "span": [int(lo_l), int(hi_l)],
             "role": "summary",
@@ -1927,53 +2157,49 @@ class AuraStore:
         scope_hi: Optional[int],
         role: Optional[str],
         limit: int,
-        cover_map: Sequence[tuple[int, int, int, int]],
     ) -> list[dict[str, Any]]:
         if not self._fts_enabled:
             rx = re.compile(re.escape(query), re.IGNORECASE)
-            return self._recall_regex(rx, scope_lo, scope_hi, role, limit, cover_map)
+            return self._recall_regex(rx, scope_lo, scope_hi, role, limit)
 
         fts_expr = _fts_query_safe(query)
         or_expr = _fts_or_query(query)
 
-        # Dedicated chapter-summary search when role='summary'
+        # Dedicated chapter-summary search when role='summary' (branches first, leaves fallback in ONE query)
         if role == "summary":
             if not fts_expr:
                 return []
-            node_rows = self._run_node_fts(fts_expr, scope_lo, scope_hi, limit, min_level=1)
+            node_rows = self._run_node_fts(fts_expr, scope_lo, scope_hi, limit, min_level=0, prefer_branches=True)
             if not node_rows and or_expr and or_expr != fts_expr:
-                node_rows = self._run_node_fts(or_expr, scope_lo, scope_hi, limit, min_level=1)
-            if not node_rows:
-                node_rows = self._run_node_fts(fts_expr, scope_lo, scope_hi, limit, min_level=0)
-            return [self._format_node_hit(nr, cover_map) for nr in node_rows[:limit]]
+                node_rows = self._run_node_fts(or_expr, scope_lo, scope_hi, limit, min_level=0, prefer_branches=True)
+            branch_rows = [nr for nr in node_rows if int(nr[0]) >= 1]
+            chosen = branch_rows if branch_rows else node_rows
+            return [self._format_node_hit(nr) for nr in chosen[:limit]]
 
         hits: list[dict[str, Any]] = []
-        seen_anchor_leaves: set[int] = set()
 
         # Channel 1: exact anchor boost when query names technical identifiers (#PR, SHA, path, Error)
-        anchor_budget = 0
         if role is None:
             q_anchors = extract_anchors(query, limit=4)
             if q_anchors:
                 anchor_budget = max(1, min(3, limit // 3))
-                for ah in self._recall_anchor(query, scope_lo, scope_hi, anchor_budget, cover_map, tokens=q_anchors):
-                    hits.append(ah)
-                    seen_anchor_leaves.add(int(ah["leaf_idx"]))
+                hits.extend(self._recall_anchor(query, scope_lo, scope_hi, anchor_budget, tokens=q_anchors))
 
-        # Channel 2: reserved chapter-summary hits (level >= 1) so segments never starve branch reductions
-        node_hits: list[dict[str, Any]] = []
-        if role is None and fts_expr and limit >= 3:
-            node_reserve = max(2, limit // 4)
-            node_rows = self._run_node_fts(fts_expr, scope_lo, scope_hi, node_reserve, min_level=1)
-            if not node_rows and or_expr and or_expr != fts_expr:
-                node_rows = self._run_node_fts(or_expr, scope_lo, scope_hi, node_reserve, min_level=1)
-            node_hits = [self._format_node_hit(nr, cover_map) for nr in node_rows[:node_reserve]]
+        # Channel 2: single-query chapter + leaf node hits (branches ranked first in SQL — zero Python set dedup)
+        all_node_rows: list[tuple[Any, ...]] = []
+        if role is None and fts_expr:
+            all_node_rows = self._run_node_fts(fts_expr, scope_lo, scope_hi, limit, min_level=0, prefer_branches=True)
+            if not all_node_rows and or_expr and or_expr != fts_expr:
+                all_node_rows = self._run_node_fts(or_expr, scope_lo, scope_hi, limit, min_level=0, prefer_branches=True)
+        branch_node_hits = [self._format_node_hit(nr) for nr in all_node_rows if int(nr[0]) >= 1]
+        node_reserve = max(1, limit // 4) if (role is None and fts_expr and limit >= 3) else 0
+        reserved_nodes = branch_node_hits[:node_reserve]
 
-        # Channel 3: diverse segment hits via SQLite window functions (deduped + capped per leaf in SQL)
-        seg_cap = max(0, limit - len(hits) - len(node_hits))
+        # Channel 3: diverse segment hits via SQLite window functions + direct frontier range JOIN
+        seg_cap = max(0, limit - len(hits) - len(reserved_nodes))
         single_leaf_scope = scope_lo is not None and scope_hi is not None and scope_lo == scope_hi
         max_per_leaf = limit if single_leaf_scope else 2
-        fetch_cap = seg_cap + len(node_hits)
+        fetch_cap = seg_cap + len(reserved_nodes)
 
         def _run_seg_query(expr: str) -> list[tuple[Any, ...]]:
             if fetch_cap <= 0:
@@ -2011,12 +2237,18 @@ class AuraStore:
                            ) AS leaf_rn
                     FROM ranked
                     WHERE key_rn = 1
+                ),
+                top_segs AS (
+                    SELECT leaf_idx, session_id, msg_id, role, text, timestamp, rank
+                    FROM per_leaf
+                    WHERE leaf_rn <= ?
+                    ORDER BY rank ASC, leaf_idx DESC
+                    LIMIT ?
                 )
-                SELECT leaf_idx, session_id, msg_id, role, text, timestamp, rank
-                FROM per_leaf
-                WHERE leaf_rn <= ?
-                ORDER BY rank ASC, leaf_idx DESC
-                LIMIT ?
+                SELECT t.leaf_idx, t.session_id, t.msg_id, t.role, t.text, t.timestamp, t.rank, f.level, f.idx
+                FROM top_segs t
+                LEFT JOIN frontier f ON t.leaf_idx BETWEEN f.lo_leaf AND f.hi_leaf
+                ORDER BY t.rank ASC, t.leaf_idx DESC
             """
             try:
                 return self._conn.execute(sql, params).fetchall()
@@ -2030,7 +2262,7 @@ class AuraStore:
         seg_hits = [
             {
                 "kind": "segment",
-                "frontier_node": self._find_covering(int(leaf_idx), cover_map),
+                "frontier_node": self._fmt_frontier(fl, fi),
                 "leaf": f"L0:{int(leaf_idx)}",
                 "leaf_idx": int(leaf_idx),
                 "role": str(seg_role),
@@ -2040,30 +2272,17 @@ class AuraStore:
                 "snippet": one_line(str(txt), 260),
                 "zoom_hint": f"aura_zoom(level=0, idx={int(leaf_idx)}, msg_id={int(mid)})",
             }
-            for leaf_idx, sid, mid, seg_role, txt, ts, _rank in seg_rows
+            for leaf_idx, sid, mid, seg_role, txt, ts, _rank, fl, fi in seg_rows
         ]
 
-        # Combine: exact anchors -> diverse segments -> reserved chapter nodes, filling up to limit
-        if len(seg_hits) < seg_cap and role is None and fts_expr:
-            # Segments came up short; allow extra node hits to fill remaining slots
-            extra = limit - len(hits) - len(seg_hits)
-            if extra > len(node_hits):
-                more_nodes = self._run_node_fts(fts_expr, scope_lo, scope_hi, extra, min_level=0)
-                if not more_nodes and or_expr and or_expr != fts_expr:
-                    more_nodes = self._run_node_fts(or_expr, scope_lo, scope_hi, extra, min_level=0)
-                seen_n = {h["node"] for h in node_hits}
-                for nr in more_nodes:
-                    nh = self._format_node_hit(nr, cover_map)
-                    if nh["node"] not in seen_n:
-                        seen_n.add(nh["node"])
-                        node_hits.append(nh)
-                        if len(hits) + len(seg_hits) + len(node_hits) >= limit:
-                            break
+        # Combine: exact anchors -> diverse segments -> chapter/node backfill from single pre-fetched list
+        if len(seg_hits) < seg_cap and role is None and all_node_rows:
+            all_node_hits = [self._format_node_hit(nr) for nr in all_node_rows]
+            hits.extend(seg_hits)
+            hits.extend(all_node_hits[: max(0, limit - len(hits))])
         else:
-            seg_hits = seg_hits[:seg_cap]
-
-        hits.extend(seg_hits)
-        hits.extend(node_hits[: max(0, limit - len(hits))])
+            hits.extend(seg_hits[:seg_cap])
+            hits.extend(reserved_nodes[: max(0, limit - len(hits))])
         return hits[:limit]
 
     def _run_node_fts(
@@ -2074,6 +2293,7 @@ class AuraStore:
         limit: int,
         *,
         min_level: int = 0,
+        prefer_branches: bool = False,
     ) -> list[tuple[Any, ...]]:
         where = ["nodes_fts MATCH ?", "n.level >= ?"]
         params: list[Any] = [expr, int(min_level)]
@@ -2081,16 +2301,24 @@ class AuraStore:
             where.append("n.hi_leaf >= ? AND n.lo_leaf <= ?")
             params.extend([scope_lo, scope_hi])
         params.append(limit)
+        order_prefix = "(n.level >= 1) DESC, " if prefer_branches else ""
         sql = f"""
-            SELECT n.level, n.idx, n.lo_leaf, n.hi_leaf, n.session_id, n.lo_msg_id,
-                   n.ts_start, n.digest, n.reduced_summary
-            FROM nodes_fts
-            JOIN nodes n
-              ON n.level = CAST(substr(nodes_fts.node_key, 1, instr(nodes_fts.node_key, ':') - 1) AS INTEGER)
-             AND n.idx = CAST(substr(nodes_fts.node_key, instr(nodes_fts.node_key, ':') + 1) AS INTEGER)
-            WHERE {' AND '.join(where)}
-            ORDER BY bm25(nodes_fts) ASC, n.level DESC, n.idx DESC
-            LIMIT ?
+            WITH matched AS (
+                SELECT n.level, n.idx, n.lo_leaf, n.hi_leaf, n.session_id, n.lo_msg_id,
+                       n.ts_start, n.digest, n.reduced_summary, bm25(nodes_fts) AS rank
+                FROM nodes_fts
+                JOIN nodes n
+                  ON n.level = nodes_fts.level
+                 AND n.idx = nodes_fts.idx
+                WHERE {' AND '.join(where)}
+                ORDER BY {order_prefix}bm25(nodes_fts) ASC, n.level DESC, n.idx DESC
+                LIMIT ?
+            )
+            SELECT m.level, m.idx, m.lo_leaf, m.hi_leaf, m.session_id, m.lo_msg_id,
+                   m.ts_start, m.digest, m.reduced_summary, f.level, f.idx
+            FROM matched m
+            LEFT JOIN frontier f ON m.lo_leaf BETWEEN f.lo_leaf AND f.hi_leaf
+            ORDER BY {order_prefix.replace('n.', 'm.')}m.rank ASC, m.level DESC, m.idx DESC
         """
         try:
             return self._conn.execute(sql, params).fetchall()
@@ -2104,24 +2332,31 @@ class AuraStore:
         scope_hi: Optional[int],
         role: Optional[str],
         limit: int,
-        cover_map: Sequence[tuple[int, int, int, int]],
     ) -> list[dict[str, Any]]:
         pat = rx.pattern
         if role == "summary":
-            where = ["level >= 1", "COALESCE(reduced_summary, digest, '') REGEXP ?"]
+            where = ["n.level >= 1", "COALESCE(n.reduced_summary, n.digest, '') REGEXP ?"]
             params: list[Any] = [pat]
             if scope_lo is not None and scope_hi is not None:
-                where.append("hi_leaf >= ? AND lo_leaf <= ?")
+                where.append("n.hi_leaf >= ? AND n.lo_leaf <= ?")
                 params.extend([scope_lo, scope_hi])
             params.append(limit)
             sql = f"""
-                SELECT level, idx, lo_leaf, hi_leaf, session_id, lo_msg_id, ts_start, digest, reduced_summary
-                FROM nodes
-                WHERE {' AND '.join(where)}
-                ORDER BY level DESC, idx DESC
-                LIMIT ?
+                WITH matched AS (
+                    SELECT n.level, n.idx, n.lo_leaf, n.hi_leaf, n.session_id, n.lo_msg_id,
+                           n.ts_start, n.digest, n.reduced_summary
+                    FROM nodes n
+                    WHERE {' AND '.join(where)}
+                    ORDER BY n.level DESC, n.idx DESC
+                    LIMIT ?
+                )
+                SELECT m.level, m.idx, m.lo_leaf, m.hi_leaf, m.session_id, m.lo_msg_id,
+                       m.ts_start, m.digest, m.reduced_summary, f.level, f.idx
+                FROM matched m
+                LEFT JOIN frontier f ON m.lo_leaf BETWEEN f.lo_leaf AND f.hi_leaf
+                ORDER BY m.level DESC, m.idx DESC
             """
-            return [self._format_node_hit(nr, cover_map) for nr in self._conn.execute(sql, params)]
+            return [self._format_node_hit(nr) for nr in self._conn.execute(sql, params)]
 
         where = ["text REGEXP ?"]
         params = [pat]
@@ -2143,17 +2378,23 @@ class AuraStore:
                        ) AS leaf_rn
                 FROM segments
                 WHERE {' AND '.join(where)}
+            ),
+            top_segs AS (
+                SELECT leaf_idx, session_id, msg_id, role, text, timestamp, seg_id
+                FROM matched
+                WHERE leaf_rn <= ?
+                ORDER BY leaf_idx DESC, seg_id DESC
+                LIMIT ?
             )
-            SELECT leaf_idx, session_id, msg_id, role, text, timestamp
-            FROM matched
-            WHERE leaf_rn <= ?
-            ORDER BY leaf_idx DESC, seg_id DESC
-            LIMIT ?
+            SELECT t.leaf_idx, t.session_id, t.msg_id, t.role, t.text, t.timestamp, f.level, f.idx
+            FROM top_segs t
+            LEFT JOIN frontier f ON t.leaf_idx BETWEEN f.lo_leaf AND f.hi_leaf
+            ORDER BY t.leaf_idx DESC, t.seg_id DESC
         """
         return [
             {
                 "kind": "segment",
-                "frontier_node": self._find_covering(int(leaf_idx), cover_map),
+                "frontier_node": self._fmt_frontier(fl, fi),
                 "leaf": f"L0:{int(leaf_idx)}",
                 "leaf_idx": int(leaf_idx),
                 "role": str(seg_role),
@@ -2163,11 +2404,11 @@ class AuraStore:
                 "snippet": one_line(str(txt), 260),
                 "zoom_hint": f"aura_zoom(level=0, idx={int(leaf_idx)}, msg_id={int(mid)})",
             }
-            for leaf_idx, sid, mid, seg_role, txt, ts in self._conn.execute(sql, params)
+            for leaf_idx, sid, mid, seg_role, txt, ts, fl, fi in self._conn.execute(sql, params)
         ]
 
     def find_focus_nodes(self, topic: str, *, before_leaf: int, limit: int = 2) -> list[TreeNode]:
-        """Find deep historical nodes (``hi_leaf < before_leaf``, ``level >= 1``) matching ``topic`` for compaction-boundary foveation."""
+        """Find deep historical nodes (``hi_leaf < before_leaf``, ``level >= 1``) matching ``topic`` in ONE SQL query."""
         q = (topic or "").strip()
         if not q or before_leaf <= 0 or limit <= 0 or not self._fts_enabled:
             return []
@@ -2175,18 +2416,32 @@ class AuraStore:
         or_expr = _fts_or_query(q)
         if not fts_expr:
             return []
+
+        def _query(expr: str) -> list[TreeNode]:
+            try:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT {_NODE_COLS_N}
+                    FROM nodes_fts
+                    JOIN nodes n
+                      ON n.level = nodes_fts.level
+                     AND n.idx = nodes_fts.idx
+                    WHERE nodes_fts MATCH ?
+                      AND n.level >= 1
+                      AND n.hi_leaf < ?
+                    ORDER BY bm25(nodes_fts) ASC, n.level DESC, n.idx DESC
+                    LIMIT ?
+                    """,
+                    (expr, int(before_leaf), int(limit)),
+                ).fetchall()
+                return self._rows_to_nodes(rows)
+            except sqlite3.DatabaseError:
+                return []
+
         with self._lock:
-            rows = self._run_node_fts(fts_expr, 0, before_leaf - 1, limit * 2, min_level=1)
-            if not rows and or_expr and or_expr != fts_expr:
-                rows = self._run_node_fts(or_expr, 0, before_leaf - 1, limit * 2, min_level=1)
-            out: list[TreeNode] = []
-            for nr in rows:
-                lvl, i = int(nr[0]), int(nr[1])
-                node = self.get_node(lvl, i)
-                if node is not None and node.hi_leaf < before_leaf:
-                    out.append(node)
-                    if len(out) >= limit:
-                        break
+            out = _query(fts_expr)
+            if not out and or_expr and or_expr != fts_expr:
+                out = _query(or_expr)
             return out
 
     # -- Deterministic replay over Hermes persistence -------------------------
@@ -2197,6 +2452,7 @@ class AuraStore:
         *,
         persistence: Any = None,
         messages: Optional[Sequence[Mapping[str, Any]]] = None,
+        cfg: Optional[AuraConfig] = None,
     ) -> int:
         """Single canonical idempotent turn ingestion across ContextEngine, MemoryProvider, and pre-compress.
 
@@ -2207,8 +2463,9 @@ class AuraStore:
         """
         if not session_id:
             return 0
+        resolved_cfg = cfg if cfg is not None else self.config()
         if persistence is not None:
-            return self.catch_up_session(persistence, session_id)
+            return self.catch_up_session(persistence, session_id, cfg=resolved_cfg)
         if not messages:
             return 0
         ingested = 0
@@ -2222,18 +2479,24 @@ class AuraStore:
             hi_id = max(int(r.get("id", 0) or 0) for r in turn_rows)
             if not uids and hi_id <= cursor:
                 continue
-            if self.ingest_turn(session_id, turn_rows) is not None:
+            if self.ingest_turn(session_id, turn_rows, cfg=resolved_cfg) is not None:
                 ingested += 1
                 cursor = max(cursor, hi_id)
         return ingested
 
-    def _collect_timeline_prompt_ids(self, msgs_repo: Any, session_id: str) -> Optional[set[int]]:
-        """Collect Hermes's authoritative human-prompt row IDs via public ``read_session_timeline``."""
+    def _collect_timeline_prompt_ids(
+        self,
+        msgs_repo: Any,
+        session_id: str,
+        *,
+        after_row_id: int = 0,
+    ) -> Optional[set[int]]:
+        """Collect Hermes's authoritative human-prompt row IDs after ``after_row_id`` via public ``read_session_timeline``."""
         read_timeline = getattr(msgs_repo, "read_session_timeline", None)
         if not callable(read_timeline):
             return None
         prompt_ids: set[int] = set()
-        after_id = 0
+        after_id = int(after_row_id or 0)
         for _ in range(100):
             try:
                 tl = read_timeline(session_id, limit=500, after_row_id=after_id)
@@ -2252,103 +2515,161 @@ class AuraStore:
             after_id = int(next_cursor)
         return prompt_ids
 
-    def catch_up_session(self, persistence: Any, session_id: str) -> int:
-        """Ingest any newly committed turns of ``session_id`` via public ``persistence.messages``.
+    def catch_up_session(
+        self,
+        persistence: Any,
+        session_id: str,
+        *,
+        cfg: Optional[AuraConfig] = None,
+    ) -> int:
+        """Incrementally ingest newly committed turns of ``session_id`` via public ``persistence.messages``.
 
-        Uses Hermes's authoritative ``read_session_timeline()`` (human-turn boundaries
-        enforced by ``session_rules.turns``) combined with one ``read_transcript(DISPLAY)``
-        pass (O(1) queries per session) and logical ``message_uid`` deduplication.
-        Falls back cleanly to timeline + ``read_prompt_page`` for lightweight repository fakes.
+        - O(1) short-circuit via ``active_watermark(session_id)`` when ``watermark <= cursor``
+          (eliminates duplicate scans between ``on_turn_complete`` / ``sync_turn`` / ``compress`` / ``replay``).
+        - O(delta) incremental tail read when ``cursor > 0`` using keyset
+          ``TranscriptRead(view=ACTIVE, after_id=...)`` + ``read_session_timeline(after_row_id=last_prompt_row_id)``.
+        - Full ``TranscriptRead(view=DISPLAY)`` runs only once on cold replay (``cursor == 0``) to capture
+          archived historical turns, then every subsequent live turn stays strictly incremental.
         """
         if persistence is None or not session_id:
             return 0
         msgs_repo = getattr(persistence, "messages", None)
         if msgs_repo is None:
             return 0
-        cursor = self.get_session_cursor(session_id)
+        cursor, last_prompt_row_id = self.get_session_cursor_state(session_id)
 
-        # Fast O(1)-query path: Hermes timeline prompt anchors + single TranscriptRead(DISPLAY) pass
+        # 1. O(1) watermark fast-path: skip immediately when no new rows were committed since cursor
+        if cursor > 0:
+            active_wm_fn = getattr(msgs_repo, "active_watermark", None)
+            if callable(active_wm_fn):
+                try:
+                    wm = active_wm_fn(session_id)
+                    if wm is not None and hasattr(wm, "last_active"):
+                        wm_id = wm.last_active
+                        if wm_id is None or int(wm_id) <= cursor:
+                            return 0
+                except Exception as exc:
+                    logger.debug("Aura active_watermark probe skipped for %s: %s", session_id, exc)
+
+        resolved_cfg = cfg if cfg is not None else self.config()
+
+        # 2. Fast transcript path: O(delta) ACTIVE keyset tail when cursor > 0, cold DISPLAY once when cursor == 0
         read_transcript = getattr(msgs_repo, "read_transcript", None)
         if callable(read_transcript):
-            prompt_ids = self._collect_timeline_prompt_ids(msgs_repo, session_id)
+            all_rows: Optional[list[Any]] = None
+            prompt_ids: Optional[set[int]] = None
+            incremental_mode = False
             try:
-                from persistence.conversation.messages import TranscriptRead, TranscriptView
+                from persistence.conversation.messages import MessageId, TranscriptRead, TranscriptView
 
-                all_rows = list(
-                    read_transcript(
+                preview_cap = max(resolved_cfg.tool_preview_chars, resolved_cfg.node_max_bytes * 2)
+                if cursor > 0 and last_prompt_row_id > 0:
+                    since_id = max(0, last_prompt_row_id - 1)
+                    inc_prompts = self._collect_timeline_prompt_ids(
+                        msgs_repo,
                         session_id,
-                        TranscriptRead(view=TranscriptView.DISPLAY, tool_preview_chars=1_200),
+                        after_row_id=last_prompt_row_id,
                     )
-                )
+                    if inc_prompts is not None:
+                        prompt_ids = {last_prompt_row_id} | inc_prompts
+                    all_rows = list(
+                        read_transcript(
+                            session_id,
+                            TranscriptRead(
+                                view=TranscriptView.ACTIVE,
+                                after_id=MessageId(since_id),
+                                tool_preview_chars=preview_cap,
+                            ),
+                        )
+                    )
+                    incremental_mode = True
+                else:
+                    prompt_ids = self._collect_timeline_prompt_ids(msgs_repo, session_id)
+                    all_rows = list(
+                        read_transcript(
+                            session_id,
+                            TranscriptRead(view=TranscriptView.DISPLAY, tool_preview_chars=preview_cap),
+                        )
+                    )
             except Exception as exc:
                 logger.debug("Aura read_transcript failed for %s (%s); trying timeline path", session_id, exc)
                 all_rows = None
+
             if all_rows is not None:
-                turns: list[list[Any]] = []
-                current: list[Any] = []
-                for row in all_rows:
-                    if _is_compaction_summary_row(row) or _is_model_only_or_hidden(row):
-                        continue
-                    rid = int(getattr(row, "id", 0) or 0)
-                    role = str(getattr(row, "role", "") or "").strip().lower()
-                    if role == "system":
-                        continue
-                    is_human_anchor = (
-                        (rid in prompt_ids)
-                        if prompt_ids is not None
-                        else (
-                            role == "user"
-                            and str(getattr(row, "display_kind", "") or "").strip().lower()
-                            not in _NON_HUMAN_USER_DISPLAY_KINDS
-                        )
-                    )
-                    if is_human_anchor:
-                        if current:
-                            turns.append(current)
-                        current = [row]
-                    elif role == "user":
-                        # Non-human/synthetic user row excluded by Hermes timeline: never split or pollute turns
-                        continue
-                    elif current:
-                        current.append(row)
-                if current:
-                    turns.append(current)
-                ingested = 0
-                cursor_advanced = False
+                # ONE batch json_each JOIN for all UIDs in the fetched rows (serves both carried-tail
+                # user-prompt detection on incremental ACTIVE reads and per-turn deduplication).
                 with self._lock:
-                    candidates = [
-                        (turn_rows, max(int(getattr(r, "id", 0) or 0) for r in turn_rows))
-                        for turn_rows in turns
-                    ]
-                    candidate_turns = [(t, hi) for t, hi in candidates if hi > cursor]
-                    # One batch json_each JOIN for all candidate UIDs (zero per-turn SQL round-trips)
-                    all_cand_uids = [
+                    all_row_uids = [
                         str(u).strip()
-                        for t, _ in candidate_turns
-                        for r in t
-                        if isinstance((u := getattr(r, "message_uid", None)), str) and u.strip()
+                        for r in all_rows
+                        if isinstance((u := getattr(r, "message_uid", None)), str)
+                        and u.strip()
+                        and (incremental_mode or int(getattr(r, "id", 0) or 0) > cursor)
                     ]
-                    known_uids = self._known_uids(all_cand_uids) if all_cand_uids else set()
-                    for turn_rows, hi_id in candidate_turns:
+                    known_uids = self._known_uids(all_row_uids) if all_row_uids else set()
+
+                    turns: list[list[Any]] = []
+                    current: list[Any] = []
+                    for row in all_rows:
+                        if _is_compaction_summary_row(row) or _is_model_only_or_hidden(row):
+                            continue
+                        rid = int(getattr(row, "id", 0) or 0)
+                        role = str(getattr(row, "role", "") or "").strip().lower()
+                        if role == "system":
+                            continue
+                        row_uid = str(getattr(row, "message_uid", "") or "").strip()
+                        is_human_anchor = (
+                            (rid in prompt_ids or (incremental_mode and role == "user" and row_uid in known_uids))
+                            if prompt_ids is not None
+                            else (
+                                role == "user"
+                                and str(getattr(row, "display_kind", "") or "").strip().lower()
+                                not in _NON_HUMAN_USER_DISPLAY_KINDS
+                            )
+                        )
+                        if is_human_anchor:
+                            if current:
+                                turns.append(current)
+                            current = [row]
+                        elif role == "user":
+                            # Non-human/synthetic user row excluded by Hermes timeline: never split or pollute turns
+                            continue
+                        elif current:
+                            current.append(row)
+                    if current:
+                        turns.append(current)
+                    ingested = 0
+                    cursor_advanced = False
+                    for turn_rows in turns:
+                        hi_id = max(int(getattr(r, "id", 0) or 0) for r in turn_rows)
+                        if hi_id <= cursor:
+                            continue
                         uids = [
                             str(u).strip()
                             for r in turn_rows
                             if isinstance((u := getattr(r, "message_uid", None)), str) and u.strip()
                         ]
+                        lo_id = min(int(getattr(r, "id", 0) or 0) for r in turn_rows)
                         if uids and all(u in known_uids for u in uids):
-                            # Carried compaction tail or /branch copy: already indexed under its message_uid
+                            # Carried compaction tail or /branch copy: advance last_row_id without clobbering
+                            # last_prompt_row_id (whose stable display sort_id belongs to the original prompt).
                             last_ts = max(float(getattr(r, "timestamp", 0.0) or 0.0) for r in turn_rows)
-                            self._set_session_cursor(session_id, hi_id, last_ts)
+                            self._set_session_cursor(
+                                session_id,
+                                hi_id,
+                                last_ts,
+                                last_prompt_row_id=(lo_id if (prompt_ids is not None and lo_id in prompt_ids) else 0),
+                            )
                             cursor_advanced = True
                             continue
-                        if self.ingest_turn(session_id, turn_rows, commit=False) is not None:
+                        if self.ingest_turn(session_id, turn_rows, commit=False, cfg=resolved_cfg) is not None:
                             ingested += 1
                             known_uids.update(uids)
                     if ingested > 0 or cursor_advanced:
                         self._conn.commit()
                 return ingested
 
-        # Timeline + PromptPage path (compatible with lightweight repository fakes)
+        # 3. Timeline + PromptPage fallback (compatible with lightweight repository fakes)
         ingested = 0
         after_id = cursor
         while True:
@@ -2375,7 +2696,7 @@ class AuraStore:
                         raw_rows = getattr(page, "rows", None)
                 rows = list(raw_rows or ())
                 if rows:
-                    created = self.ingest_turn(session_id, rows)
+                    created = self.ingest_turn(session_id, rows, cfg=resolved_cfg)
                     if created is not None:
                         ingested += 1
                 after_id = max(after_id, row_id)
@@ -2389,6 +2710,7 @@ class AuraStore:
         *,
         include_hidden: bool = False,
         dry_run: bool = False,
+        rebalance: bool = False,
         exclude_session_ids: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Deterministically replay all interactive sessions from ``persistence`` chronologically."""
@@ -2421,6 +2743,7 @@ class AuraStore:
         turns_ingested = 0
         turns_skipped = 0
 
+        cfg = self.config()
         hidden_sources = _hidden_session_sources()
         for sid, source, _started in ordered:
             if not sid or sid in excluded:
@@ -2435,18 +2758,24 @@ class AuraStore:
                 except Exception:
                     pass
                 continue
-            n = self.catch_up_session(persistence, sid)
+            n = self.catch_up_session(persistence, sid, cfg=cfg)
             if n > 0:
                 turns_ingested += n
             else:
                 turns_skipped += 1
 
-        if not dry_run and turns_ingested > 0:
-            self.fold_frontier()
+        rebalanced = False
+        if not dry_run:
+            if rebalance:
+                self.rebalance_frontier(cfg=cfg)
+                rebalanced = True
+            elif turns_ingested > 0:
+                self.fold_frontier(cfg=cfg)
 
         return {
             "ok": True,
             "dry_run": dry_run,
+            "rebalanced": rebalanced,
             "sessions_scanned": sessions_scanned,
             "turns_ingested": turns_ingested,
             "sessions_already_current": turns_skipped,
@@ -2466,21 +2795,25 @@ class AuraStore:
                     (SELECT COUNT(*) FROM nodes WHERE reduced_summary IS NOT NULL),
                     (SELECT COUNT(*) FROM segments),
                     (SELECT COUNT(*) FROM session_cursors),
-                    (SELECT COUNT(*) FROM subtree s JOIN nodes n ON n.level = s.level AND n.idx = s.idx WHERE n.reduced_summary IS NULL)
+                    (SELECT COUNT(*) FROM subtree s JOIN nodes n ON n.level = s.level AND n.idx = s.idx WHERE n.reduced_summary IS NULL),
+                    (SELECT COUNT(*) FROM frontier),
+                    (SELECT COALESCE(SUM(line_bytes), 0) FROM frontier)
                 """
             ).fetchone()
-            node_count, reduced_count, seg_count, sess_count, due_count = (int(x or 0) for x in counts)
-            frontier_nodes = self.get_frontier_nodes()
-            f_bytes = sum(n.line_bytes() for n in frontier_nodes)
+            node_count, reduced_count, seg_count, sess_count, due_count, f_count, f_bytes = (
+                int(x or 0) for x in counts
+            )
+            user_ver_row = self._conn.execute("PRAGMA user_version").fetchone()
+            schema_ver = int(user_ver_row[0]) if user_ver_row is not None else SCHEMA_VERSION
             return {
                 "db_path": str(self.db_path),
-                "schema_version": SCHEMA_VERSION,
+                "schema_version": schema_ver,
                 "fts_porter": self._fts_enabled,
                 "leaves": self.leaf_count,
                 "nodes": node_count,
                 "segments": seg_count,
                 "sessions_indexed": sess_count,
-                "frontier_nodes": len(frontier_nodes),
+                "frontier_nodes": f_count,
                 "frontier_bytes": f_bytes,
                 "reduced_nodes": reduced_count,
                 "reduce_due_nodes": due_count,

@@ -225,29 +225,6 @@ def _dedupe_bounded(items: Iterable[str], limit: int) -> list[str]:
     return out
 
 
-_FILLER_OPENER_RE = re.compile(
-    r"^(?:"
-    r"(?:fair|good|great|nice|solid|valid)\s+(?:call-?outs?|catches?|catch|point|points|question|check|checks)"
-    r"|(?:got\s+it|gotcha|makes\s+sense|understood|sure(?:\s+thing)?|yes|yep|yeah|right|agreed|copy\s+that|done|all\s+set|my\s+bad)"
-    r")(?:\s*[!.,:;—–-]+\s*)+",
-    re.IGNORECASE,
-)
-
-
-def _strip_filler_opener(text: str) -> str:
-    """Trim leading conversational pleasantries from a reply so L0 digests lead with signal."""
-    s = _WS_RE.sub(" ", (text or "")).strip()
-    if not s:
-        return ""
-    for _ in range(2):
-        nxt = _FILLER_OPENER_RE.sub("", s, count=1).strip()
-        if nxt and nxt != s and len(nxt) >= 16:
-            s = nxt
-        else:
-            break
-    return s
-
-
 def extract_anchors(text: str, *, limit: int = 12) -> list[str]:
     """Extract exact high-signal identifiers (PRs, branches, SHAs, error classes, paths)."""
     if not text:
@@ -269,9 +246,6 @@ def extract_anchors(text: str, *, limit: int = 12) -> list[str]:
         if not p.startswith("http"):
             found.append(p)
     return _dedupe_bounded(found, limit)
-
-
-_extract_anchors = extract_anchors
 
 
 def _summarize_tool_call(name: str, args: Mapping[str, Any]) -> tuple[str, list[str]]:
@@ -461,10 +435,10 @@ def project_turn(
     dedup_spills = _dedupe_bounded(spill_refs, max(4, anchor_budget // 2))
     dedup_errors = _dedupe_bounded(errors, 4)
     dedup_actions = _dedupe_bounded(actions, 8)
-    anchors = _extract_anchors("\n".join(raw_anchor_pool), limit=anchor_budget)
+    anchors = extract_anchors("\n".join(raw_anchor_pool), limit=anchor_budget)
 
     primary_ask = one_line(user_asks[0], 180) if user_asks else "(no user text)"
-    raw_reply = _strip_filler_opener(assistant_texts[-1]) if assistant_texts else ""
+    raw_reply = assistant_texts[-1] if assistant_texts else ""
     final_reply = one_line(raw_reply, 180 if len(primary_ask) <= 24 else 160) if raw_reply else ""
 
     parts: list[str] = [f"user: {primary_ask}"]

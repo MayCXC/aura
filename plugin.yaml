@@ -1,5 +1,5 @@
 name: aura
-version: 0.2.0
+version: 1.0.0
 manifest_version: 2
 api_version: 1
 description: Unified binary-tree memory and context engine plugin for Hermes Agent (deterministic anchor indices + append-only MMR binary tree + Porter FTS5 over SQLite).
@@ -29,7 +29,7 @@ config_schema:
   frontier_high_bytes:
     type: int
     default: 32000
-    description: Upper byte ceiling of the leading binary-tree frontier before oldest sibling pairs fold (~8K tokens).
+    description: Upper byte ceiling of the leading binary-tree frontier before most-due sibling pairs fold (~8K tokens).
   frontier_low_ratio:
     type: float
     default: 0.5
