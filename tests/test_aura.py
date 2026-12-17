@@ -539,7 +539,7 @@ def test_v1_to_v2_migration_preserves_summaries_and_fts(tmp_path: Path) -> None:
         assert node.reduced_summary == "Migrated quantum crystal summary"
         assert node.reduced_source == "aux"
         assert node.anchor_index["anchors"] == ["#999"]
-        assert store.stats()["schema_version"] == 3
+        assert store.stats()["schema_version"] == 4
         res = store.recall("quantum crystal", role="summary")
         assert res["ok"] is True and res["count"] == 1
         assert res["hits"][0]["node"] == "L1:0"
@@ -856,7 +856,12 @@ def test_v2_to_v3_migration_and_message_metadata_grouping(tmp_path: Path) -> Non
             created_at REAL NOT NULL DEFAULT 0.0, PRIMARY KEY (level, idx)
         );
         CREATE TABLE segments (seg_id INTEGER PRIMARY KEY AUTOINCREMENT, leaf_idx INTEGER NOT NULL, session_id TEXT NOT NULL, msg_id INTEGER NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, timestamp REAL NOT NULL DEFAULT 0.0);
-        INSERT INTO meta(key, value) VALUES ('schema_version', '2'), ('leaf_count', '1'), ('frontier_parts', '[[0, 0]]');
+        INSERT INTO meta(key, value) VALUES
+            ('schema_version', '2'),
+            ('leaf_count', '1'),
+            ('frontier_parts', '[[0, 0]]'),
+            ('session_state:s-old', '{"start_leaf": 0, "snapshot": "legacy snap"}'),
+            ('session_state_order', '["s-old"]');
         INSERT INTO nodes VALUES (0, 0, 0, 0, 's-old', 10, 11, 100.0, 101.0, 'user: legacy turn', '{"user_asks":["legacy turn"],"files":[],"spills":[],"errors":[],"actions":[],"anchors":[],"sessions":["s-old"],"turn_count":1}', NULL, NULL, 0, 101.0);
         """
     )
@@ -864,9 +869,27 @@ def test_v2_to_v3_migration_and_message_metadata_grouping(tmp_path: Path) -> Non
     conn.close()
 
     st = AuraStore(db_path=db)
-    assert st.stats()["schema_version"] == SCHEMA_VERSION == 3
+    assert st.stats()["schema_version"] == SCHEMA_VERSION == 4
     assert st.leaf_count == 1
     assert st.get_node(0, 0) is not None
+    # Legacy meta session_state:* migrated into normalized session_states table
+    assert st.get_session_state("s-old") == {"start_leaf": 0, "snapshot": "legacy snap"}
+    assert st._conn.execute("SELECT COUNT(*) FROM meta WHERE key LIKE 'session_state%'").fetchone()[0] == 0
+    # Verify PK-indexable nodes_fts join (no full SCAN on nodes)
+    plan = " ".join(
+        str(r[-1])
+        for r in st._conn.execute(
+            """
+            EXPLAIN QUERY PLAN
+            SELECT n.level, n.idx FROM nodes_fts
+            JOIN nodes n
+              ON n.level = CAST(substr(nodes_fts.node_key, 1, instr(nodes_fts.node_key, ':') - 1) AS INTEGER)
+             AND n.idx = CAST(substr(nodes_fts.node_key, instr(nodes_fts.node_key, ':') + 1) AS INTEGER)
+            WHERE nodes_fts MATCH '"legacy"'
+            """
+        ).fetchall()
+    )
+    assert "SEARCH n USING" in plan and "SCAN n " not in plan, f"Expected indexed PK seek on nodes, got: {plan}"
     # Updating existing v2 leaf via physical (session_id, lo_msg_id) backfills anchor_uid & ingested_uids cleanly
     updated = st.ingest_turn(
         "s-old",
@@ -877,6 +900,23 @@ def test_v2_to_v3_migration_and_message_metadata_grouping(tmp_path: Path) -> Non
     )
     assert updated is not None and updated.idx == 0 and st.leaf_count == 1
     assert st.find_earliest_leaf_by_uids(["uid-legacy-12"]) == 0
+    # Verify SQL window-function diversity prevents a noisy leaf (15 matching segments) from starving other leaves
+    noisy_rows = [{"id": 100, "role": "user", "content": "noisy hypercube query", "timestamp": 200.0}]
+    for k in range(15):
+        noisy_rows.append({"id": 101 + k, "role": "tool", "tool_name": "grep", "content": f"hypercube hit {k}", "timestamp": 200.0 + k})
+    st.ingest_turn("s-noisy", noisy_rows)
+    st.ingest_turn(
+        "s-other",
+        [
+            {"id": 200, "role": "user", "content": "second leaf hypercube note", "timestamp": 300.0},
+            {"id": 201, "role": "assistant", "content": "second leaf hypercube answer", "timestamp": 301.0},
+        ],
+    )
+    rec_div = st.recall("hypercube", mode="fts", role="tool_result", limit=5)
+    assert rec_div["ok"] is True and rec_div["count"] <= 2  # single noisy leaf capped at 2 by SQL ROW_NUMBER()
+    rec_all = st.recall("hypercube", mode="fts", limit=5)
+    hit_leaves = {h.get("leaf") for h in rec_all["hits"] if h.get("kind") == "segment"}
+    assert "L0:1" in hit_leaves and "L0:2" in hit_leaves
     st.close()
 
     # 2. group_message_turns respects _compressed_summary, model_only, display_kind, _row_id, and message_uid

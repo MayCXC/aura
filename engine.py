@@ -88,6 +88,7 @@ def _assemble_compacted(
         "role": "user",
         "content": summary_content,
         "_compressed_summary": True,
+        "display_metadata": {"model_only": True},
     }
     # Anchor timestamp to the summarized span so background compaction never bumps MAX(timestamp) (#166359)
     summary_ts = max(

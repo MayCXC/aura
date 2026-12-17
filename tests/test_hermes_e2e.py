@@ -366,9 +366,16 @@ def test_real_hermes_persistence_compaction_timeline_uid_and_branch_e2e(
         assert len(summary_rows) == 1
         assert summary_rows[0]["timestamp"] <= 1700000013.0
         assert "leaves 0..3" in summary_rows[0]["content"]  # exact message_uid boundary before Turn 4 (leaf 4) & Turn 5 (leaf 5)
+        assert summary_rows[0]["display_metadata"].get("model_only") is True
         tail_tagged = [m for m in compacted if m.get("_compaction_tail") is True]
         assert len(tail_tagged) == 4
-        bridge_rows = [m for m in compacted if isinstance(m.get("display_metadata"), dict) and m["display_metadata"].get("model_only")]
+        bridge_rows = [
+            m
+            for m in compacted
+            if not m.get("_compressed_summary")
+            and isinstance(m.get("display_metadata"), dict)
+            and m["display_metadata"].get("model_only")
+        ]
         for br in bridge_rows:
             assert br["role"] == "assistant"
 
@@ -380,12 +387,26 @@ def test_real_hermes_persistence_compaction_timeline_uid_and_branch_e2e(
             carried_tail_count=tail_count,
         )
 
-        # Hermes's OWN read_session_timeline MUST NOT include Aura's compaction banner or model_only bridges!
+        # Hermes's OWN read_session_timeline AND chat UI display projection MUST NOT show compaction banners or bridges!
+        from session_rules.turns import project_compaction_message_for_display
+
         tl_after = persistence.messages.read_session_timeline(sid, limit=100)
         previews = [e.preview for e in tl_after.entries]
         assert len(previews) == 6, f"Expected 6 real human prompts in timeline, got: {previews}"
         assert not any("CONTEXT COMPACTION" in p for p in previews)
         assert not any("Aura memory frontier loaded" in p for p in previews)
+
+        resume = persistence.messages.read_resume_conversations(sid)
+        model_dicts = [m.as_openai_message() for m in resume.model]
+        display_dicts = [m.as_openai_message() for m in resume.display]
+        ui_projected = [pm for m in display_dicts if (pm := project_compaction_message_for_display(m)) is not None]
+        # Model replay keeps the compaction frontier; chat UI hides BOTH the banner and model_only bridges!
+        assert any("AURA MEMORY FRONTIER" in str(m.get("content", "")) for m in model_dicts)
+        assert not any("AURA MEMORY FRONTIER" in str(m.get("content", "")) for m in ui_projected)
+        assert not any("Aura memory frontier loaded" in str(m.get("content", "")) for m in ui_projected)
+        # /undo rewind plan targets real human Turn 5, never the compaction banner
+        rewind_plan = persistence.messages.plan_user_turn_rewind(sid, -1)
+        assert "Turn 5:" in str(rewind_plan.live_view.get("content", ""))
 
         # Re-running catch_up_session AFTER in-place compaction MUST create ZERO duplicate leaves!
         ingested_after_compact = st.catch_up_session(persistence, str(sid))
