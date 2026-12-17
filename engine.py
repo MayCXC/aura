@@ -53,11 +53,56 @@ def _resolve_model_threshold(
     return best_val
 
 
-def _strip_leading_orphan_tools(tail: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop leading ``tool`` messages whose matching assistant ``tool_calls`` were compacted away."""
+def _is_compaction_scaffolding(msg: Any) -> bool:
+    """True for Aura/Hermes compaction handoffs and model_only alternation bridges."""
+    if not isinstance(msg, dict):
+        return False
+    if msg.get("_compressed_summary"):
+        return True
+    dm = msg.get("display_metadata")
+    if isinstance(dm, dict) and bool(dm.get("model_only")):
+        return True
+    raw = msg.get("content")
+    if isinstance(raw, str) and raw.lstrip().startswith(("[CONTEXT COMPACTION", "[CONTEXT SUMMARY]:")):
+        return True
+    return False
+
+
+def _align_tail_start(non_system: list[dict[str, Any]], head_end: int, tail_start: int) -> int:
+    """Keep an atomic assistant(tool_calls) + tool-results round intact at ``tail_start``.
+
+    Without this, slicing mid-turn across a parallel tool batch (> protect_last_n tool rows)
+    orphans and drops every active tool result the model is about to read.
+    """
+    pos = tail_start
+    if pos > head_end and pos < len(non_system) and str(non_system[pos].get("role") or "").strip().lower() == "tool":
+        # Walk back past contiguous tool rows to include their paired assistant(tool_calls)
+        scan = pos
+        while scan > head_end and str(non_system[scan - 1].get("role") or "").strip().lower() == "tool":
+            scan -= 1
+        if (
+            scan > head_end
+            and str(non_system[scan - 1].get("role") or "").strip().lower() == "assistant"
+            and non_system[scan - 1].get("tool_calls")
+        ):
+            pos = scan - 1
+    return pos
+
+
+def _strip_leading_tail_scaffolding(tail: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop leading orphan ``tool`` rows and prior compaction scaffolding from the front of ``tail``.
+
+    Stripping strictly from the front keeps ``tail`` an exact suffix of ``messages`` so
+    Hermes's ``carried_tail_count`` matches ``messages[-tail_count:]`` 1-to-1.
+    """
     idx = 0
-    while idx < len(tail) and str(tail[idx].get("role") or "").strip().lower() == "tool":
-        idx += 1
+    while idx < len(tail):
+        msg = tail[idx]
+        role = str(msg.get("role") or "").strip().lower()
+        if role == "tool" or _is_compaction_scaffolding(msg):
+            idx += 1
+            continue
+        break
     return tail[idx:]
 
 
@@ -119,7 +164,7 @@ def _assemble_compacted(
 
     out: list[dict[str, Any]] = [_copy_for_compaction(m) for m in system_msgs]
     for m in head:
-        if m.get("_compressed_summary"):
+        if _is_compaction_scaffolding(m):
             continue
         out.append(_copy_for_compaction(m))
     # Preserve strict role alternation between head / summary_msg / tail; mark bridges model_only so DISPLAY stays clean
@@ -319,10 +364,14 @@ class AuraContextEngine(ContextEngine):
             self._recompute_threshold(self._model, self._provider)
 
     def has_content_to_compress(self, messages: list[dict[str, Any]]) -> bool:
-        non_system = sum(
-            1 for m in messages if isinstance(m, dict) and str(m.get("role") or "").strip().lower() != "system"
+        real_non_system = sum(
+            1
+            for m in messages
+            if isinstance(m, dict)
+            and str(m.get("role") or "").strip().lower() != "system"
+            and not _is_compaction_scaffolding(m)
         )
-        return non_system > (self.protect_first_n + self.protect_last_n)
+        return real_non_system > (self.protect_first_n + self.protect_last_n)
 
     def update_from_response(self, usage: dict[str, Any]) -> None:
         if not isinstance(usage, dict):
@@ -405,11 +454,11 @@ class AuraContextEngine(ContextEngine):
             return messages
 
         head_end = min(self.protect_first_n, max(0, len(non_system) - self.protect_last_n))
-        tail_start = max(head_end, len(non_system) - self.protect_last_n)
+        tail_start = _align_tail_start(non_system, head_end, max(head_end, len(non_system) - self.protect_last_n))
 
         head = non_system[:head_end]
-        to_compact = non_system[head_end:tail_start]
-        tail = _strip_leading_orphan_tools(non_system[tail_start:])
+        to_compact = [m for m in non_system[head_end:tail_start] if not _is_compaction_scaffolding(m)]
+        tail = _strip_leading_tail_scaffolding(non_system[tail_start:])
 
         if not to_compact:
             return messages

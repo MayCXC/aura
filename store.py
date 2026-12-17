@@ -7,7 +7,6 @@ direct-path fallback for standalone tests/CLI. Zero files outside SQLite.
 
 from __future__ import annotations
 
-import functools
 import json
 import logging
 import re
@@ -128,16 +127,12 @@ WITH RECURSIVE subtree(level, idx) AS (
 """
 
 
-@functools.lru_cache(maxsize=64)
-def _compile_sql_regexp(pattern: str) -> re.Pattern[str]:
-    return re.compile(pattern, re.IGNORECASE)
-
-
 def _sql_regexp(pattern: Optional[str], text: Optional[str]) -> int:
     if not pattern or text is None:
         return 0
     try:
-        return 1 if _compile_sql_regexp(str(pattern)).search(str(text)) else 0
+        # Python's stdlib re.compile() already maintains an internal 512-entry cache.
+        return 1 if re.compile(str(pattern), re.IGNORECASE).search(str(text)) else 0
     except re.error:
         return 0
 
@@ -692,13 +687,16 @@ class AuraStore:
                     """,
                     (session_id, max(0, int(start_leaf)), snapshot, now),
                 )
-            # Atomic SQL anti-join LRU pruning (single statement, zero Python order-list JSON)
+            # Reclaim large KV-prefix snapshots beyond the newest ``keep`` sessions while
+            # preserving structural ``start_leaf`` (S) forever so resuming old sessions keeps [0..S) disjoint.
             self._conn.execute(
                 """
-                DELETE FROM session_states
-                WHERE session_id NOT IN (
-                    SELECT session_id FROM session_states ORDER BY seq DESC LIMIT ?
-                )
+                UPDATE session_states
+                SET snapshot = NULL
+                WHERE snapshot IS NOT NULL
+                  AND session_id NOT IN (
+                      SELECT session_id FROM session_states ORDER BY seq DESC LIMIT ?
+                  )
                 """,
                 (keep,),
             )

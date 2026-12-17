@@ -764,13 +764,13 @@ def test_session_lifecycle_switch_branch_reset_undo_and_atomic_eviction(tmp_path
     assert st_solo.find_session_leaf_by_user_text("sess-solo", "boop") == 4
     st_solo.close()
 
-    # 7. Atomic coupled LRU eviction: no orphan session_start_leaf left behind
+    # 7. Snapshot reclamation preserves structural start_leaf (S) forever while reclaiming old 32KB snapshots
     st_ev = AuraStore(db_path=tmp_path / "evict.db")
     st_ev.set_session_state("ev-1", 1, "snap1", overwrite=True, max_retained=2)
     st_ev.set_session_state("ev-2", 2, "snap2", overwrite=True, max_retained=2)
     st_ev.set_session_state("ev-3", 3, "snap3", overwrite=True, max_retained=2)
-    assert st_ev.get_session_state("ev-1") is None
-    assert st_ev.get_session_start_leaf("ev-1") is None
+    assert st_ev.get_session_state("ev-1") == {"start_leaf": 1, "snapshot": None}
+    assert st_ev.get_session_start_leaf("ev-1") == 1
     assert st_ev.get_session_snapshot("ev-1") is None
     assert st_ev.get_session_state("ev-2") == {"start_leaf": 2, "snapshot": "snap2"}
     assert st_ev.get_session_state("ev-3") == {"start_leaf": 3, "snapshot": "snap3"}
@@ -935,3 +935,62 @@ def test_v2_to_v3_migration_and_message_metadata_grouping(tmp_path: Path) -> Non
     assert [m["id"] for m in grouped[0]] == [50, 51]
     assert [m["message_uid"] for m in grouped[0]] == ["u50", "u51"]
     assert [m["id"] for m in grouped[1]] == [52, 53]
+
+
+def test_multi_compaction_scaffolding_noop_and_parallel_tool_tail_alignment(tmp_path: Path) -> None:
+    db = tmp_path / "multi_compact.db"
+    eng = AuraContextEngine(context_length=200_000, db_path=db)
+    eng.protect_first_n = 0
+    eng.protect_last_n = 4
+    eng.on_session_start("s-multi", context_length=200_000)
+
+    # 1. Compaction #1 followed immediately by re-compacting its output is a strict NO-OP
+    msgs: list[dict[str, Any]] = [{"role": "system", "content": "sys"}]
+    for i in range(4):
+        msgs.append({"role": "user", "content": f"Prompt {i} on mod_{i}.py"})
+        msgs.append({"role": "assistant", "content": f"Reply {i}"})
+    c1 = eng.compress(msgs, current_tokens=160_000)
+    assert eng.compression_count == 1
+    assert eng.has_content_to_compress(c1) is False
+    c2 = eng.compress(c1, current_tokens=160_000)
+    assert c2 == c1
+    assert eng.compression_count == 1  # did NOT stack a second summary or bump compression_count
+
+    # 2. Compaction #2 after new turns strips prior summary & model_only bridge cleanly (never stacking)
+    c1_more = list(c1)
+    for i in range(4, 7):
+        c1_more.append({"role": "user", "content": f"Prompt {i} on mod_{i}.py"})
+        c1_more.append({"role": "assistant", "content": f"Reply {i}"})
+    assert eng.has_content_to_compress(c1_more) is True
+    c3 = eng.compress(c1_more, current_tokens=160_000)
+    assert eng.compression_count == 2
+    assert sum(1 for m in c3 if m.get("_compressed_summary")) == 1
+    assert sum(1 for m in c3 if isinstance(m.get("display_metadata"), dict) and m["display_metadata"].get("model_only") and not m.get("_compressed_summary")) <= 1
+
+    # 3. Mid-turn parallel tool batch (> protect_last_n tool results): tail walks back to keep assistant(tool_calls) + ALL tool results intact!
+    parallel_msgs: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Old turn 0"},
+        {"role": "assistant", "content": "Old reply 0"},
+        {"role": "user", "content": "Old turn 1"},
+        {"role": "assistant", "content": "Old reply 1"},
+        {"role": "user", "content": "Active parallel batch turn"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": f"tc_{k}", "type": "function", "function": {"name": "read_file", "arguments": f'{{"path":"f_{k}.py"}}'}}
+                for k in range(6)
+            ],
+        },
+        *[
+            {"role": "tool", "tool_call_id": f"tc_{k}", "tool_name": "read_file", "content": f"content_{k}"}
+            for k in range(6)
+        ],
+    ]
+    c_par = eng.compress(parallel_msgs, current_tokens=160_000)
+    tail_tools = [m for m in c_par if m.get("role") == "tool"]
+    assert len(tail_tools) == 6, f"Expected all 6 active parallel tool results preserved, got {len(tail_tools)}"
+    tail_calls = [m for m in c_par if m.get("role") == "assistant" and m.get("tool_calls")]
+    assert len(tail_calls) == 1
+    eng.on_session_end("s-multi", c_par)
