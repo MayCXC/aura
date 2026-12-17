@@ -104,7 +104,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             )
             print(json.dumps(res, indent=2, ensure_ascii=False))
             return 0 if res.get("ok") else 1
-        frontier = store.render_frontier(include_reduce_hint=True)
+        frontier = store.render_frontier(include_reduce_hint=True, read_only=True)
         print(frontier or "(empty Aura tree — run `hermes aura replay` to index state.db)")
         return 0
     finally:

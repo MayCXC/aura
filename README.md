@@ -23,9 +23,10 @@ duplication, zero files outside SQLite, zero external Python dependencies).
   precedence, Three-Level Convergence Escalation, per-node retry backoff).
 - **Disjoint cache-preserving prompt layout:**
   - Static permanent rules stay in Hermes's built-in `SOUL.md` / `MEMORY.md` / `USER.md`.
-  - `[0..S)` (cross-session history before this session started) is snapshotted
-    once in `MemoryProvider.system_prompt_block()` (`32 KB -> 16 KB` frontier,
-    ~4K-8K tokens, surviving even mid-session compaction in prompt cache).
+  - `[0..S)` (cross-session history before this session started) is rendered
+    read-only on demand by `MemoryProvider.system_prompt_block()` (`32 KB -> 16 KB`
+    frontier, ~4K-8K tokens); Hermes core freezes and persists `sessions.system_prompt`
+    across turns and restarts, and refreshes it intentionally at compaction / prompt-rebuild boundaries.
   - `[S..C)` (turns compacted mid-session) folds into the same binary tree via
     `ContextEngine.compress()` after v2 fail-closed `MemoryProvider.on_pre_compress()`,
     with optional zero-cache-cost compaction-boundary foveation for `focus_topic`.

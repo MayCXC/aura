@@ -1326,6 +1326,32 @@ class AuraStore:
             self._conn.commit()
             return self._get_nodes_for_parts(parts)
 
+    def _project_frontier_prefix(self, hi_leaf: int) -> list[TreeNode]:
+        """Pure read-only projection of the current ``frontier_parts`` onto ``[0..hi_leaf]`` inclusive.
+
+        Preserves exact node alignment (and therefore byte-identical rendering) with Turn 1
+        whenever ``[0..hi_leaf]`` has not folded, decomposes any single node straddling
+        ``hi_leaf`` down to already-existing descendants strictly ``<= hi_leaf``, and performs
+        ZERO writes or commits (safe for subagents, cron, and Hermes ``reconstruct_static_prefix``).
+        """
+        if hi_leaf < 0:
+            return []
+        frontier = self.get_frontier_nodes()
+        if not frontier:
+            return []
+        out: list[TreeNode] = []
+        for node in frontier:
+            if node.lo_leaf > hi_leaf:
+                break
+            if node.hi_leaf <= hi_leaf:
+                out.append(node)
+                continue
+            # Single node straddling hi_leaf: decompose strictly within [node.lo_leaf..hi_leaf] using existing nodes
+            dyadic = self._dyadic_cover(node.lo_leaf, hi_leaf)
+            out.extend(self._get_nodes_for_parts(dyadic))
+            break
+        return out
+
     def render_frontier(
         self,
         *,
@@ -1334,6 +1360,7 @@ class AuraStore:
         max_bytes: Optional[int] = None,
         context_length: int = 0,
         include_reduce_hint: bool = True,
+        read_only: bool = False,
     ) -> str:
         """Render the chronological binary-tree frontier covering ``[lo_leaf, hi_leaf]``."""
         cfg = self.config()
@@ -1346,7 +1373,9 @@ class AuraStore:
             if end < lo_leaf:
                 return ""
 
-            if lo_leaf == 0 and end == total - 1:
+            if lo_leaf == 0 and read_only:
+                nodes = self._project_frontier_prefix(end)
+            elif lo_leaf == 0 and end == total - 1:
                 self.fold_frontier(context_length=context_length)
                 nodes = self.get_frontier_nodes()
             else:
@@ -2449,7 +2478,7 @@ class AuraStore:
 
     def export_memory_notes(self) -> str:
         """Return a read-only Markdown digest of the active Aura frontier."""
-        frontier = self.render_frontier(include_reduce_hint=False)
+        frontier = self.render_frontier(include_reduce_hint=False, read_only=True)
         if not frontier:
             return ""
         return f"# Aura Memory Tree Frontier\n\n{frontier}\n"

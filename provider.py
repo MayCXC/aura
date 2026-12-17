@@ -1,8 +1,9 @@
 """Aura MemoryProvider — cross-session binary-tree memory and v2 pre-compress checkpoint.
 
-Owns the static cross-session half of Aura:
-- ``system_prompt_block()``: renders the byte-stable ``[0..S)`` historical tree
-  frontier once per session (surviving even mid-session compaction in cache).
+Owns the cross-session half of Aura:
+- ``system_prompt_block()``: pure read-only render of the ``[0..S)`` historical tree
+  frontier on demand (Hermes core freezes and persists ``sessions.system_prompt``
+  across turns/restarts and calls ``system_prompt_block()`` at rebuild boundaries).
 - ``on_pre_compress()``: API v2 fail-closed checkpoint that commits any
   un-indexed turns into ``aura.db`` before ``ContextEngine.compress()`` folds.
 - ``read_memory_notes()``: read-only Markdown digest of the active frontier.
@@ -80,7 +81,7 @@ class AuraMemoryProvider(MemoryProvider):
             return None
 
     def initialize(self, session_id: str, **kwargs: Any) -> None:
-        """Bind profile home once, replay any unseen prior turns, and snapshot ``[0..S)`` once."""
+        """Bind profile home once, replay any unseen prior turns, and record structural ``[0..S)`` boundary."""
         raw_home = kwargs.get("hermes_home")
         if raw_home and self._hermes_home is None:
             self._hermes_home = Path(str(raw_home))
@@ -187,6 +188,7 @@ class AuraMemoryProvider(MemoryProvider):
                 lo_leaf=0,
                 hi_leaf=self._session_start_leaf - 1,
                 include_reduce_hint=True,
+                read_only=True,
             )
             return f"{_FRONTIER_HEADER}\n\n{frontier}" if frontier else ""
         except Exception as exc:

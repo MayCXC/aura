@@ -1001,3 +1001,32 @@ def test_multi_compaction_scaffolding_noop_and_parallel_tool_tail_alignment(tmp_
     tail_calls = [m for m in c_par if m.get("role") == "assistant" and m.get("tool_calls")]
     assert len(tail_calls) == 1
     eng.on_session_end("s-multi", c_par)
+
+    # 4. Pure read-only prefix projection: byte-identical Turn 1 vs post-turn rebuild when [0..S) didn't fold,
+    #    handles straddling folded nodes cleanly, and performs ZERO SQLite writes (safe under PRAGMA query_only=ON).
+    ro_home = tmp_path / "ro_home"
+    ro_home.mkdir()
+    st_ro = AuraStore(hermes_home=ro_home, config=AuraConfig(frontier_high_bytes=4_000, frontier_low_ratio=0.5))
+    for i in range(18):
+        st_ro.ingest_turn("old", [FakeRow(id=i + 1, session_id="old", role="user", content=f"Seed {i} " + ("x" * 120))])
+    st_ro.fold_frontier()
+    # Add 2 more leaves staying under 4000B high watermark (hysteresis band between 2000B and 4000B)
+    for i in range(18, 20):
+        st_ro.ingest_turn("old", [FakeRow(id=i + 1, session_id="old", role="user", content=f"Seed {i} " + ("x" * 120))])
+    st_ro.close()
+
+    mp_ro = AuraMemoryProvider()
+    mp_ro.initialize("sess-ro", hermes_home=str(ro_home), resumed=False)
+    turn1_block = mp_ro.system_prompt_block()
+    assert mp_ro._session_start_leaf == 20
+    # Append 2 in-session turns (still under high watermark): read-only prefix projection MUST be byte-identical to Turn 1!
+    st_ro2 = AuraStore(hermes_home=ro_home, config=AuraConfig(frontier_high_bytes=4_000, frontier_low_ratio=0.5))
+    st_ro2.ingest_turn("sess-ro", [FakeRow(id=100, session_id="sess-ro", role="user", content="Live turn 20")])
+    st_ro2.ingest_turn("sess-ro", [FakeRow(id=101, session_id="sess-ro", role="user", content="Live turn 21")])
+    st_ro2.close()
+    # Enforce PRAGMA query_only = ON on provider's store connection to prove ZERO SQLite writes!
+    mp_ro._open_store()._conn.execute("PRAGMA query_only = ON")
+    after_turns_block = mp_ro.system_prompt_block()
+    assert after_turns_block == turn1_block
+    mp_ro._open_store()._conn.execute("PRAGMA query_only = OFF")
+    mp_ro.shutdown()

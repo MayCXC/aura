@@ -9,7 +9,7 @@ Owns the active-session half of Aura:
   committed turns from ``persistence.messages`` into ``aura.db`` using the exact
   same ``ingest_turn()`` function as historical replay.
 - ``compress(messages, ...)``: folds compacted ``[S..C)`` turns into the binary
-  tree (never duplicating ``[0..S)`` already snapshotted in ``system_prompt_block()``)
+  tree (never duplicating ``[0..S)`` already served by ``system_prompt_block()``)
   and emits a strict-alternation OpenAI message sequence.
 """
 
@@ -200,7 +200,8 @@ class AuraContextEngine(ContextEngine):
         self.protect_first_n = resolved.protect_first_n
         self.protect_last_n = resolved.protect_last_n
         self._provider: str = ""
-        self._recompute_threshold("")
+        self._model: str = ""
+        self.update_model("", self.context_length)
 
         self.last_prompt_tokens = 0
         self.last_completion_tokens = 0
@@ -212,7 +213,6 @@ class AuraContextEngine(ContextEngine):
         self._session_db: Any = None
         self._persistence: Any = None
         self._store: Optional[AuraStore] = None
-        self._model: str = ""
 
     @property
     def name(self) -> str:
@@ -226,17 +226,6 @@ class AuraContextEngine(ContextEngine):
                 config=self._config_override,
             )
         return self._store
-
-    def _recompute_threshold(self, model: str, provider: str = "") -> None:
-        eff_provider = provider or self._provider
-        try:
-            super().update_model(model, self.context_length, "", "", eff_provider, "")
-        except Exception:
-            self.threshold_percent = self._config_threshold_percent
-            self.threshold_tokens = int(self.context_length * self._config_threshold_percent)
-        self.threshold_tokens = max(1, int(self.threshold_tokens))
-        if self._threshold_tokens_cap is not None and self._threshold_tokens_cap > 0:
-            self.threshold_tokens = min(self.threshold_tokens, self._threshold_tokens_cap)
 
     def clone_for_agent(self) -> "AuraContextEngine":
         """Return a fresh per-agent instance sharing durable SQLite storage without deep-copying locks."""
@@ -254,7 +243,7 @@ class AuraContextEngine(ContextEngine):
         clone.protect_first_n = self.protect_first_n
         clone.protect_last_n = self.protect_last_n
         clone._provider = self._provider
-        clone._recompute_threshold(self._model, self._provider)
+        clone.update_model(self._model, self.context_length, provider=self._provider)
         return clone
 
     def bind_session_state(self, session_db: Any = None, session_id: str = "", *, persistence: Any = None) -> None:
@@ -289,7 +278,7 @@ class AuraContextEngine(ContextEngine):
                 self._get_store().inherit_session_start_leaf(parent_sid, self._session_id)
             except Exception:
                 pass
-        self._recompute_threshold(self._model)
+        self.update_model(self._model, self.context_length)
 
     def on_session_reset(self) -> None:
         self.last_prompt_tokens = 0
@@ -334,11 +323,13 @@ class AuraContextEngine(ContextEngine):
         eff_ctx = int(context_length) if context_length and int(context_length) > 0 else self.context_length
         try:
             super().update_model(self._model, eff_ctx, base_url, api_key, self._provider, api_mode)
-            if self._threshold_tokens_cap is not None and self._threshold_tokens_cap > 0:
-                self.threshold_tokens = min(max(1, self.threshold_tokens), self._threshold_tokens_cap)
         except Exception:
             self.context_length = eff_ctx
-            self._recompute_threshold(self._model, self._provider)
+            self.threshold_percent = self._config_threshold_percent
+            self.threshold_tokens = int(eff_ctx * self._config_threshold_percent)
+        self.threshold_tokens = max(1, int(self.threshold_tokens))
+        if self._threshold_tokens_cap is not None and self._threshold_tokens_cap > 0:
+            self.threshold_tokens = min(self.threshold_tokens, self._threshold_tokens_cap)
 
     def has_content_to_compress(self, messages: list[dict[str, Any]]) -> bool:
         real_non_system = sum(

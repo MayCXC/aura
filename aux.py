@@ -179,6 +179,7 @@ class AuxSummarizer:
         surrounding = store.render_frontier(
             max_bytes=cfg.aux_context_bytes,
             include_reduce_hint=False,
+            read_only=True,
         )
         max_b = cfg.node_max_bytes
         stricter_b = max(160, min(320, int(max_b * 0.65)))
