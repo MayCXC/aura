@@ -50,6 +50,10 @@ def _split_turns_from_openai_messages(messages: list[dict[str, Any]]) -> list[li
         if role == "user":
             if current:
                 turns.append(current)
+            raw_content = str(msg.get("content") or "")
+            if raw_content.lstrip().startswith("[CONTEXT COMPACTION"):
+                current = []
+                continue
             enriched = dict(msg)
             enriched.setdefault("id", idx + 1)
             current = [enriched]

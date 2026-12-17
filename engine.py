@@ -31,8 +31,16 @@ from .tools import dispatch_tool_call, get_tool_schemas as _aura_tool_schemas
 logger = logging.getLogger(__name__)
 
 
-def _resolve_model_threshold(model: str, model_thresholds: dict[str, float], base: float) -> float:
-    """Resolve per-model compaction threshold (longest case-insensitive substring match, fallback to base)."""
+def _resolve_model_threshold(
+    model: str, model_thresholds: dict[str, float], base: float, provider: str = ""
+) -> float:
+    """Resolve per-model compaction threshold via Hermes's canonical ``resolve_model_threshold``."""
+    try:
+        from agent.context_compressor import resolve_model_threshold
+
+        return float(resolve_model_threshold(model, model_thresholds or {}, base, provider))
+    except Exception:
+        pass
     m = (model or "").strip().lower()
     best_len = -1
     best_val = base
@@ -92,11 +100,13 @@ class AuraContextEngine(ContextEngine):
 
         resolved = config if config is not None else resolve_config(hermes_home=self._hermes_home)
         self.context_length = int(context_length or 200_000)
+        self._config_threshold_percent = resolved.threshold_percent
         self.threshold_percent = resolved.threshold_percent
         self.model_thresholds: dict[str, float] = dict(resolved.model_thresholds)
         self._threshold_tokens_cap: Optional[int] = resolved.threshold_tokens_cap
         self.protect_first_n = resolved.protect_first_n
         self.protect_last_n = resolved.protect_last_n
+        self._provider: str = ""
         self._recompute_threshold("")
 
         self.last_prompt_tokens = 0
@@ -123,8 +133,12 @@ class AuraContextEngine(ContextEngine):
             )
         return self._store
 
-    def _recompute_threshold(self, model: str) -> None:
-        effective_pct = _resolve_model_threshold(model, self.model_thresholds, self.threshold_percent)
+    def _recompute_threshold(self, model: str, provider: str = "") -> None:
+        eff_provider = provider or self._provider
+        effective_pct = _resolve_model_threshold(
+            model, self.model_thresholds, self._config_threshold_percent, eff_provider
+        )
+        self.threshold_percent = effective_pct
         computed = max(1, int(self.context_length * effective_pct))
         if self._threshold_tokens_cap is not None and self._threshold_tokens_cap > 0:
             computed = min(computed, self._threshold_tokens_cap)
@@ -139,12 +153,14 @@ class AuraContextEngine(ContextEngine):
             config=self._config_override,
             llm_facade=self._llm_facade,
         )
+        clone._config_threshold_percent = self._config_threshold_percent
         clone.threshold_percent = self.threshold_percent
         clone.model_thresholds = dict(self.model_thresholds)
         clone._threshold_tokens_cap = self._threshold_tokens_cap
         clone.protect_first_n = self.protect_first_n
         clone.protect_last_n = self.protect_last_n
-        clone._recompute_threshold(self._model)
+        clone._provider = self._provider
+        clone._recompute_threshold(self._model, self._provider)
         return clone
 
     def bind_session_state(self, session_db: Any = None, session_id: str = "", *, persistence: Any = None) -> None:
@@ -205,9 +221,17 @@ class AuraContextEngine(ContextEngine):
     ) -> None:
         if model:
             self._model = str(model)
+        if provider:
+            self._provider = str(provider)
         if context_length and int(context_length) > 0:
             self.context_length = int(context_length)
-        self._recompute_threshold(self._model)
+        self._recompute_threshold(self._model, self._provider)
+
+    def has_content_to_compress(self, messages: list[dict[str, Any]]) -> bool:
+        non_system = sum(
+            1 for m in messages if isinstance(m, dict) and str(m.get("role") or "").strip().lower() != "system"
+        )
+        return non_system > (self.protect_first_n + self.protect_last_n)
 
     def update_from_response(self, usage: dict[str, Any]) -> None:
         if not isinstance(usage, dict):
