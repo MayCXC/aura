@@ -87,7 +87,7 @@ d(l, i) = \frac{T + 1}{2^l} - i = \frac{(T + 1) - i \cdot 2^l}{2^l}
 
 Ties break oldest-first. Both the cross-session frontier (`[0..S)`) and mid-session compaction spans (`[S..C)`, seeded incrementally from existing `frontier` rows) use the same merger.
 
-### Why This Formula
+### Why This Formula?
 
 Modeling continuous node span $`s(a)`$ at turn age $`a \in [1, T]`$ under a fixed token budget $`\int_1^T \frac{da}{s(a)} = K`$ and a power-law recall prior $`w(a) \propto a^{-p}`$, minimizing expected temporal resolution bit-loss gives:
 
