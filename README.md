@@ -38,7 +38,7 @@ Compaction trigger thresholds are read directly from Hermes's standard
 `compression:` config block (`threshold`, `model_thresholds`, `threshold_tokens`,
 `protect_first_n`, `protect_last_n`).
 
-## Tools
+## Tools:
 
 - `aura_zoom(level, idx, depth?, msg_id?, full?)`: Expands `level > 0` by `depth`
   levels (`1..3`, up to 8 descendants in one call); on `level == 0` returns a bounded
@@ -51,7 +51,7 @@ Compaction trigger thresholds are read directly from Hermes's standard
 - `aura_reduce(level, idx, summary)`: Writes or refines the reduced summary line
   for a merged branch node (`level >= 1`).
 
-## Architecture
+## Architecture:
 
 - **One per-profile cross-session binary tree:** Each leaf (`L0:i`) is one
   logical user turn (`PromptPage` / `TranscriptRow` group). Live ingestion
@@ -75,7 +75,7 @@ Compaction trigger thresholds are read directly from Hermes's standard
     with optional zero-cache-cost compaction-boundary foveation for `focus_topic`.
   - `[C..now]` remains verbatim OpenAI `messages[]`.
 
-## Frontier Decay Geometry
+### Frontier Decay Geometry
 
 Aura's active frontier lives in a normalized SQLite table (`frontier(lo_leaf, hi_leaf, level, idx, line_bytes)`) and forms a **strict binary-tree antichain**: no node is an ancestor or descendant of another, and every historical turn $`0 \dots T - 1`$ is covered by exactly one node $`L_{l, i}`$ spanning $`[i \cdot 2^l,\; (i + 1) \cdot 2^l)`$.
 
@@ -103,7 +103,7 @@ Three structural properties fix the discrete merge rule uniquely:
 - **Newest-leaf aging**: Measuring a pair's age from its newest leaf $`(i + 2) \cdot 2^l - 1`$ rather than its oldest yields $`(T - ((i + 2) \cdot 2^l - 1)) / 2^l = d(l, i) - 2`$, preventing wide blocks whose right half is recent from rewriting stable prefix lines early.
 - **Dyadic batch hysteresis** ($`r = \tfrac{1}{2}`$): Growing append-only from $`\tfrac{1}{2} H`$ to $`H`$ keeps the prompt prefix 100% cache-stable between batches while halving node count per fold (matching binary branching $`1/2`$ and keeping amortized prefix-cache misses low under standard prompt-caching pricing).
 
-## References & Influences
+## References & Influences:
 
 - **Hermes Agent** (`ContextEngine`, `MemoryProvider`, `persistence.messages`, `plugins.plugin_storage.plugin_db`)
 - **VCC** (*View-oriented Conversation Compiler for Agent Trace Analysis*, Zhang & Agrawala, `arXiv:2603.29678`) — progressive-disclosure `V_ui` / `V_full` views, role-tagged retrieval, and immutable pre-lowering coordinates
