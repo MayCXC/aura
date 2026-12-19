@@ -802,7 +802,7 @@ def test_direct_schema_pk_indexed_fts_diversity_and_message_metadata_grouping(tm
     st = AuraStore(db_path=db)
     assert st.stats()["schema_version"] == SCHEMA_VERSION == 1
     assert st.leaf_count == 0
-    # Verify PK-indexable integer nodes_fts join (no string slicing, no full SCAN on nodes)
+    # Verify INTEGER PRIMARY KEY seek on nodes_fts external-content join (no full SCAN on nodes)
     plan = " ".join(
         str(r[-1])
         for r in st._conn.execute(
@@ -810,13 +810,12 @@ def test_direct_schema_pk_indexed_fts_diversity_and_message_metadata_grouping(tm
             EXPLAIN QUERY PLAN
             SELECT n.level, n.idx FROM nodes_fts
             JOIN nodes n
-              ON n.level = nodes_fts.level
-             AND n.idx = nodes_fts.idx
+              ON n.node_id = nodes_fts.rowid
             WHERE nodes_fts MATCH '"hypercube"'
             """
         ).fetchall()
     )
-    assert "SEARCH n USING" in plan and "SCAN n " not in plan, f"Expected indexed PK seek on nodes, got: {plan}"
+    assert "SEARCH n USING INTEGER PRIMARY KEY" in plan and "SCAN n " not in plan, f"Expected integer PK seek on nodes, got: {plan}"
     # Verify mid-turn in-place leaf update & message_uid lookup
     st.ingest_turn(
         "s-live",
@@ -1660,4 +1659,76 @@ def test_endogenous_kernel_and_effect_typed_indirection(tmp_path: Path) -> None:
             st_sub.close()
     finally:
         st.close()
+
+
+def test_external_content_fts_triggers_integrity_and_vacuum(tmp_path: Path) -> None:
+    """Both segments_fts and nodes_fts must be SQLite external-content FTS5 tables maintained
+    solely by SQLite triggers (zero manual Python sync), passing native FTS5 'integrity-check'
+    across insert, in-place replace, ancestor refresh, reduction, raw SQL delete, and VACUUM.
+    """
+    db = tmp_path / "ext_fts.db"
+    st = AuraStore(db_path=db)
+    try:
+        # 1. Initial ingest of 2 turns + mid-turn in-place replace on leaf 0
+        st.ingest_turn(
+            "sess-ext",
+            [
+                {"id": 1, "role": "user", "content": "Investigate /src/zaphod_core.py and #404", "message_uid": "u-1", "timestamp": 100.0},
+            ],
+        )
+        st.ingest_turn(
+            "sess-ext",
+            [
+                {"id": 1, "role": "user", "content": "Investigate /src/zaphod_core.py and #404", "message_uid": "u-1", "timestamp": 100.0},
+                {"id": 2, "role": "assistant", "content": "Patched /src/zaphod_core.py cleanly", "message_uid": "u-2", "timestamp": 101.0},
+            ],
+        )
+        st.ingest_turn(
+            "sess-ext",
+            [
+                {"id": 3, "role": "user", "content": "Follow-up check on #404", "message_uid": "u-3", "timestamp": 102.0},
+                {"id": 4, "role": "assistant", "content": "All green for #404", "message_uid": "u-4", "timestamp": 103.0},
+            ],
+        )
+        # 2. Build branch L1:0, reduce it, then trigger ancestor refresh via re-ingest on leaf 1
+        parent = st.ensure_parent_node(1, 0)
+        assert parent is not None
+        red = st.apply_reduction(1, 0, "Fixed zaphod routing regression", source="main")
+        assert red["ok"] is True
+        st.ingest_turn(
+            "sess-ext",
+            [
+                {"id": 3, "role": "user", "content": "Follow-up check on #404", "message_uid": "u-3", "timestamp": 102.0},
+                {"id": 4, "role": "assistant", "content": "All green for #404 plus extra verification", "message_uid": "u-4", "timestamp": 103.5},
+            ],
+        )
+        # 3. Verify branch focus search matches both reduced_summary (nodes_fts) and normalized branch anchors (node_anchors)
+        focus_summary = st.find_focus_nodes("zaphod routing", before_leaf=2, limit=2)
+        assert [(n.level, n.idx) for n in focus_summary] == [(1, 0)]
+        focus_anchor = st.find_focus_nodes("#404", before_leaf=2, limit=2)
+        assert [(n.level, n.idx) for n in focus_anchor] == [(1, 0)]
+
+        # 4. Raw SQL DELETE outside Python must fire SQLite trigger with zero FTS drift
+        st._conn.execute("DELETE FROM segments WHERE leaf_idx = 1")
+        st._conn.commit()
+
+        # 5. Native SQLite FTS5 integrity-check BEFORE and AFTER VACUUM (proves explicit INTEGER PK stability)
+        st._conn.execute("INSERT INTO segments_fts(segments_fts) VALUES ('integrity-check')")
+        st._conn.execute("INSERT INTO nodes_fts(nodes_fts) VALUES ('integrity-check')")
+        st._conn.commit()
+        st._conn.execute("VACUUM")
+        st._conn.execute("INSERT INTO segments_fts(segments_fts) VALUES ('integrity-check')")
+        st._conn.execute("INSERT INTO nodes_fts(nodes_fts) VALUES ('integrity-check')")
+
+        # Confirm zero stale segment hits remain for deleted leaf 1 segment
+        rec = st.recall("extra verification", mode="fts", role="assistant", limit=5)
+        assert rec["hits"] == []
+        # Confirm leaf 0 segment hit and L1:0 summary hit both resolve cleanly after VACUUM
+        rec0 = st.recall("Patched", mode="fts", role="assistant", limit=5)
+        assert len(rec0["hits"]) == 1 and rec0["hits"][0]["leaf_idx"] == 0
+        rec_sum = st.recall("zaphod routing", mode="fts", role="summary", limit=5)
+        assert len(rec_sum["hits"]) == 1 and rec_sum["hits"][0]["node"] == "L1:0"
+    finally:
+        st.close()
+
 

@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS frontier (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_frontier_node ON frontier (level, idx);
 
 CREATE TABLE IF NOT EXISTS nodes (
+    node_id INTEGER PRIMARY KEY,
     level INTEGER NOT NULL,
     idx INTEGER NOT NULL,
     lo_leaf INTEGER NOT NULL,
@@ -102,7 +103,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     reduced_source TEXT,
     created_at REAL NOT NULL DEFAULT 0.0,
     anchor_uid TEXT,
-    PRIMARY KEY (level, idx)
+    UNIQUE (level, idx)
 );
 
 CREATE INDEX IF NOT EXISTS idx_nodes_leaves ON nodes (lo_leaf, hi_leaf);
@@ -119,6 +120,7 @@ CREATE TABLE IF NOT EXISTS node_anchors (
 );
 
 CREATE INDEX IF NOT EXISTS idx_node_anchors_leaf_val ON node_anchors (kind, value_lc, idx) WHERE level = 0;
+CREATE INDEX IF NOT EXISTS idx_node_anchors_branch_val ON node_anchors (value_lc, level, idx) WHERE level >= 1;
 
 CREATE TABLE IF NOT EXISTS segments (
     seg_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -419,24 +421,51 @@ class AuraStore:
         with self._lock:
             self._conn.executescript(_SCHEMA_SQL)
             try:
-                self._conn.execute(
+                self._conn.executescript(
                     """
                     CREATE VIRTUAL TABLE IF NOT EXISTS segments_fts USING fts5(
                         text,
+                        content='segments',
+                        content_rowid='seg_id',
                         tokenize='porter unicode61'
-                    )
-                    """
-                )
-                self._conn.execute(
-                    """
+                    );
+                    CREATE TRIGGER IF NOT EXISTS segments_fts_insert AFTER INSERT ON segments BEGIN
+                        INSERT INTO segments_fts(rowid, text) VALUES (new.seg_id, new.text);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS segments_fts_delete AFTER DELETE ON segments BEGIN
+                        INSERT INTO segments_fts(segments_fts, rowid, text)
+                        VALUES ('delete', old.seg_id, old.text);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS segments_fts_update AFTER UPDATE OF text ON segments
+                    WHEN old.text IS NOT new.text BEGIN
+                        INSERT INTO segments_fts(segments_fts, rowid, text)
+                        VALUES ('delete', old.seg_id, old.text);
+                        INSERT INTO segments_fts(rowid, text) VALUES (new.seg_id, new.text);
+                    END;
+
                     CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
-                        level UNINDEXED,
-                        idx UNINDEXED,
                         digest,
                         reduced_summary,
-                        anchors_text,
+                        content='nodes',
+                        content_rowid='node_id',
                         tokenize='porter unicode61'
-                    )
+                    );
+                    CREATE TRIGGER IF NOT EXISTS nodes_fts_insert AFTER INSERT ON nodes BEGIN
+                        INSERT INTO nodes_fts(rowid, digest, reduced_summary)
+                        VALUES (new.node_id, new.digest, new.reduced_summary);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS nodes_fts_delete AFTER DELETE ON nodes BEGIN
+                        INSERT INTO nodes_fts(nodes_fts, rowid, digest, reduced_summary)
+                        VALUES ('delete', old.node_id, old.digest, old.reduced_summary);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS nodes_fts_update
+                    AFTER UPDATE OF digest, reduced_summary ON nodes
+                    WHEN old.digest IS NOT new.digest OR old.reduced_summary IS NOT new.reduced_summary BEGIN
+                        INSERT INTO nodes_fts(nodes_fts, rowid, digest, reduced_summary)
+                        VALUES ('delete', old.node_id, old.digest, old.reduced_summary);
+                        INSERT INTO nodes_fts(rowid, digest, reduced_summary)
+                        VALUES (new.node_id, new.digest, new.reduced_summary);
+                    END;
                     """
                 )
                 self._fts_enabled = True
@@ -808,20 +837,6 @@ class AuraStore:
             ).fetchone()
             return self._row_to_node(row) if row is not None else None
 
-    def _sync_node_fts(self, node: TreeNode) -> None:
-        if not self._fts_enabled:
-            return
-        anchors_text = " ".join(
-            list(node.anchor_index.get("anchors") or [])
-            + list(node.anchor_index.get("files") or [])
-            + list(node.anchor_index.get("errors") or [])
-        )
-        self._conn.execute("DELETE FROM nodes_fts WHERE level = ? AND idx = ?", (node.level, node.idx))
-        self._conn.execute(
-            "INSERT INTO nodes_fts(level, idx, digest, reduced_summary, anchors_text) VALUES (?, ?, ?, ?, ?)",
-            (node.level, node.idx, node.digest, node.reduced_summary or "", anchors_text),
-        )
-
     def _upsert_node_anchors(self, level: int, idx: int, anchor_index: Mapping[str, Any]) -> None:
         self._conn.execute("DELETE FROM node_anchors WHERE level = ? AND idx = ?", (int(level), int(idx)))
         rows: list[tuple[int, int, str, int, str, str]] = []
@@ -880,7 +895,6 @@ class AuraStore:
         self._upsert_node_anchors(node.level, node.idx, node.anchor_index)
         refreshed = self.get_node(node.level, node.idx)
         if refreshed is not None:
-            self._sync_node_fts(refreshed)
             self._update_frontier_line_bytes(refreshed)
 
     def _known_uids(self, uids: Sequence[str]) -> set[str]:
@@ -1110,11 +1124,6 @@ class AuraStore:
             return node
 
     def _replace_segments(self, leaf_idx: int, session_id: str, segments: Sequence[RoleSegment]) -> None:
-        if self._fts_enabled:
-            self._conn.execute(
-                "DELETE FROM segments_fts WHERE rowid IN (SELECT seg_id FROM segments WHERE leaf_idx = ?)",
-                (leaf_idx,),
-            )
         self._conn.execute("DELETE FROM segments WHERE leaf_idx = ?", (leaf_idx,))
         self._insert_segments(leaf_idx, session_id, segments)
 
@@ -1159,19 +1168,15 @@ class AuraStore:
             idx //= 2
 
     def _insert_segments(self, leaf_idx: int, session_id: str, segments: Sequence[RoleSegment]) -> None:
-        for seg in segments:
-            cur = self._conn.execute(
-                """
-                INSERT INTO segments(leaf_idx, session_id, msg_id, role, text, timestamp)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (leaf_idx, session_id, seg.msg_id, seg.role, seg.text, seg.timestamp),
-            )
-            if self._fts_enabled and cur.lastrowid is not None:
-                self._conn.execute(
-                    "INSERT INTO segments_fts(rowid, text) VALUES (?, ?)",
-                    (int(cur.lastrowid), seg.text),
-                )
+        if not segments:
+            return
+        self._conn.executemany(
+            """
+            INSERT INTO segments(leaf_idx, session_id, msg_id, role, text, timestamp)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [(leaf_idx, session_id, seg.msg_id, seg.role, seg.text, seg.timestamp) for seg in segments],
+        )
 
     def ensure_parent_node(
         self,
@@ -1782,7 +1787,6 @@ class AuraStore:
             )
             updated = self.get_node(level, idx)
             if updated is not None:
-                self._sync_node_fts(updated)
                 self._update_frontier_line_bytes(updated)
             self._conn.commit()
             return {
@@ -2380,8 +2384,7 @@ class AuraStore:
                        n.ts_start, n.digest, n.reduced_summary, bm25(nodes_fts) AS rank
                 FROM nodes_fts
                 JOIN nodes n
-                  ON n.level = nodes_fts.level
-                 AND n.idx = nodes_fts.idx
+                  ON n.node_id = nodes_fts.rowid
                 WHERE {' AND '.join(where)}
                 ORDER BY {order_prefix}bm25(nodes_fts) ASC, n.level DESC, n.idx DESC
                 LIMIT ?
@@ -2510,14 +2513,12 @@ class AuraStore:
         return self._select_submodular_hits(candidates, limit)
 
     def find_focus_nodes(self, topic: str, *, before_leaf: int, limit: int = 2) -> list[TreeNode]:
-        """Find deep historical nodes (``hi_leaf < before_leaf``, ``level >= 1``) matching ``topic`` in ONE SQL query."""
+        """Find deep historical nodes (``hi_leaf < before_leaf``, ``level >= 1``) matching ``topic``."""
         q = (topic or "").strip()
-        if not q or before_leaf <= 0 or limit <= 0 or not self._fts_enabled:
+        if not q or before_leaf <= 0 or limit <= 0:
             return []
         fts_expr = _fts_query_safe(q)
         or_expr = _fts_or_query(q)
-        if not fts_expr:
-            return []
 
         def _query(expr: str) -> list[TreeNode]:
             try:
@@ -2526,8 +2527,7 @@ class AuraStore:
                     SELECT {_NODE_COLS_N}
                     FROM nodes_fts
                     JOIN nodes n
-                      ON n.level = nodes_fts.level
-                     AND n.idx = nodes_fts.idx
+                      ON n.node_id = nodes_fts.rowid
                     WHERE nodes_fts MATCH ?
                       AND n.level >= 1
                       AND n.hi_leaf < ?
@@ -2540,10 +2540,42 @@ class AuraStore:
             except sqlite3.DatabaseError:
                 return []
 
+        def _query_branch_anchors(exclude: set[tuple[int, int]], need: int) -> list[TreeNode]:
+            tokens = list(dict.fromkeys(tok.lower() for tok in q.split() if len(tok) >= 2))
+            if not tokens or need <= 0:
+                return []
+            ph = ",".join("?" for _ in tokens)
+            try:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT {_NODE_COLS_N}
+                    FROM node_anchors na
+                    JOIN nodes n
+                      ON n.level = na.level
+                     AND n.idx = na.idx
+                    WHERE na.level >= 1
+                      AND n.hi_leaf < ?
+                      AND na.value_lc IN ({ph})
+                    GROUP BY n.node_id
+                    ORDER BY COUNT(DISTINCT na.value_lc) DESC, n.level DESC, n.idx DESC
+                    LIMIT ?
+                    """,
+                    [int(before_leaf), *tokens, int(need + len(exclude))],
+                ).fetchall()
+            except sqlite3.DatabaseError:
+                return []
+            nodes = self._rows_to_nodes(rows)
+            return [nd for nd in nodes if (nd.level, nd.idx) not in exclude][:need]
+
         with self._lock:
-            out = _query(fts_expr)
-            if not out and or_expr and or_expr != fts_expr:
-                out = _query(or_expr)
+            out: list[TreeNode] = []
+            if self._fts_enabled and fts_expr:
+                out = _query(fts_expr)
+                if not out and or_expr and or_expr != fts_expr:
+                    out = _query(or_expr)
+            if len(out) < limit:
+                seen = {(nd.level, nd.idx) for nd in out}
+                out.extend(_query_branch_anchors(seen, limit - len(out)))
             return out
 
     # -- Deterministic replay over Hermes persistence -------------------------
