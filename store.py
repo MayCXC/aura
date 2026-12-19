@@ -1329,17 +1329,56 @@ class AuraStore:
             )
             return self._upsert_node(parent)
 
-    def get_frontier_nodes(self) -> list[TreeNode]:
-        """Fetch all active frontier ``TreeNode``s in exact ``lo_leaf`` order via a direct indexed JOIN."""
+    def get_children(self, level: int, idx: int) -> tuple[Optional[TreeNode], Optional[TreeNode]]:
+        """Fetch both binary-tree children ``(level-1, 2*idx)`` and ``(level-1, 2*idx+1)`` in ONE range query."""
+        if level < 1:
+            return None, None
+        lo_c = int(idx) << 1
+        hi_c = lo_c + 1
         with self._lock:
             rows = self._conn.execute(
-                f"""
-                SELECT {_NODE_COLS_N}
-                FROM frontier f
-                JOIN nodes n ON n.level = f.level AND n.idx = f.idx
-                ORDER BY f.lo_leaf ASC
-                """
+                f"SELECT {_NODE_COLS} FROM nodes WHERE level = ? AND idx BETWEEN ? AND ? ORDER BY idx ASC",
+                (int(level) - 1, lo_c, hi_c),
             ).fetchall()
+            by_idx = {nd.idx: nd for nd in self._rows_to_nodes(rows)}
+            return by_idx.get(lo_c), by_idx.get(hi_c)
+
+    def get_frontier_nodes(self, *, max_bytes: Optional[int] = None) -> list[TreeNode]:
+        """Fetch active frontier ``TreeNode``s in exact ``lo_leaf`` order via a direct indexed JOIN.
+
+        When ``max_bytes`` is set, trims to the newest-fitting suffix directly inside SQLite via a
+        window running sum on ``line_bytes`` before joining ``node_anchors``.
+        """
+        with self._lock:
+            if max_bytes is not None and max_bytes > 0:
+                rows = self._conn.execute(
+                    f"""
+                    WITH suffix AS (
+                        SELECT level, idx, lo_leaf,
+                               ROW_NUMBER() OVER (ORDER BY lo_leaf DESC) AS rn,
+                               SUM(line_bytes) OVER (
+                                   ORDER BY lo_leaf DESC
+                                   ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                               ) AS cum_bytes
+                        FROM frontier
+                    )
+                    SELECT {_NODE_COLS_N}
+                    FROM suffix s
+                    JOIN nodes n ON n.level = s.level AND n.idx = s.idx
+                    WHERE s.cum_bytes <= ? OR s.rn = 1
+                    ORDER BY s.lo_leaf ASC
+                    """,
+                    (int(max_bytes),),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT {_NODE_COLS_N}
+                    FROM frontier f
+                    JOIN nodes n ON n.level = f.level AND n.idx = f.idx
+                    ORDER BY f.lo_leaf ASC
+                    """
+                ).fetchall()
             return self._rows_to_nodes(rows)
 
     def _get_leaves_range(self, lo_leaf: int, hi_leaf: int) -> list[TreeNode]:
@@ -1678,60 +1717,44 @@ class AuraStore:
     def _project_frontier_prefix(self, hi_leaf: int, *, max_bytes: Optional[int] = None) -> list[TreeNode]:
         """Pure read-only SQLite range projection of ``frontier`` onto ``[0..hi_leaf]`` inclusive.
 
-        When ``max_bytes`` is supplied and no frontier node straddles ``hi_leaf``, trims to the
-        newest-fitting suffix directly inside SQLite via a window running sum on ``line_bytes``
-        before fetching ``node_anchors`` or rendering strings. Performs ZERO writes or commits.
+        Executed in ONE SQLite query: detects any straddling boundary node via window
+        ``MAX(CASE WHEN hi_leaf > ? THEN 1 ELSE 0 END) OVER ()`` and, when none straddles and
+        ``max_bytes`` is supplied, trims to the newest-fitting suffix inside SQLite before joining
+        ``node_anchors``. Performs ZERO writes or commits.
         """
         if hi_leaf < 0:
             return []
-        straddle = self._conn.execute(
-            "SELECT lo_leaf FROM frontier WHERE lo_leaf <= ? AND hi_leaf > ? LIMIT 1",
-            (int(hi_leaf), int(hi_leaf)),
-        ).fetchone()
-        if straddle is None and max_bytes is not None and max_bytes > 0:
-            rows = self._conn.execute(
-                f"""
-                WITH suffix AS (
-                    SELECT level, idx, lo_leaf,
-                           ROW_NUMBER() OVER (ORDER BY lo_leaf DESC) AS rn,
-                           SUM(line_bytes) OVER (
-                               ORDER BY lo_leaf DESC
-                               ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                           ) AS cum_bytes
-                    FROM frontier
-                    WHERE lo_leaf <= ?
-                )
-                SELECT {_NODE_COLS_N}
-                FROM suffix s
-                JOIN nodes n ON n.level = s.level AND n.idx = s.idx
-                WHERE s.cum_bytes <= ? OR s.rn = 1
-                ORDER BY s.lo_leaf ASC
-                """,
-                (int(hi_leaf), int(max_bytes)),
-            ).fetchall()
-            return self._rows_to_nodes(rows)
+        budget = int(max_bytes) if (max_bytes is not None and max_bytes > 0) else 0
         rows = self._conn.execute(
             f"""
+            WITH scoped AS (
+                SELECT level, idx, lo_leaf, hi_leaf,
+                       ROW_NUMBER() OVER (ORDER BY lo_leaf DESC) AS rn,
+                       SUM(line_bytes) OVER (
+                           ORDER BY lo_leaf DESC
+                           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                       ) AS cum_bytes,
+                       MAX(CASE WHEN hi_leaf > ? THEN 1 ELSE 0 END) OVER () AS has_straddle
+                FROM frontier
+                WHERE lo_leaf <= ?
+            )
             SELECT {_NODE_COLS_N}
-            FROM frontier f
-            JOIN nodes n ON n.level = f.level AND n.idx = f.idx
-            WHERE f.lo_leaf <= ?
-            ORDER BY f.lo_leaf ASC
+            FROM scoped s
+            JOIN nodes n ON n.level = s.level AND n.idx = s.idx
+            WHERE s.has_straddle = 1 OR ? <= 0 OR s.cum_bytes <= ? OR s.rn = 1
+            ORDER BY s.lo_leaf ASC
             """,
-            (int(hi_leaf),),
+            (int(hi_leaf), int(hi_leaf), budget, budget),
         ).fetchall()
         if not rows:
             return []
         nodes = self._rows_to_nodes(rows)
-        out: list[TreeNode] = []
-        for node in nodes:
-            if node.hi_leaf <= hi_leaf:
-                out.append(node)
-                continue
-            dyadic = self._dyadic_cover(node.lo_leaf, hi_leaf)
-            out.extend(self._get_nodes_for_parts(dyadic))
-            break
-        return out
+        if nodes[-1].hi_leaf <= hi_leaf:
+            return nodes
+        # Decompose the single straddling rightmost node strictly within <= hi_leaf
+        straddler = nodes[-1]
+        dyadic = self._dyadic_cover(straddler.lo_leaf, hi_leaf)
+        return nodes[:-1] + self._get_nodes_for_parts(dyadic)
 
     def render_frontier_with_hint(
         self,
@@ -1758,11 +1781,14 @@ class AuraStore:
             if end < lo_leaf:
                 return "", ""
 
+            full_frontier_view = False
             if lo_leaf == 0 and read_only:
                 nodes = self._project_frontier_prefix(end, max_bytes=budget)
+                full_frontier_view = end == total - 1
             elif lo_leaf == 0 and end == total - 1:
                 self.fold_frontier(context_length=context_length, cfg=cfg)
-                nodes = self.get_frontier_nodes()
+                nodes = self.get_frontier_nodes(max_bytes=budget)
+                full_frontier_view = True
             else:
                 nodes = self._fit_span_parts(lo_leaf, end, budget, cfg=cfg)
 
@@ -1782,7 +1808,11 @@ class AuraStore:
 
             hint = ""
             if include_reduce_hint and not cfg.aux_summary:
-                ready_node = self._first_ready_reduction_under([(n.level, n.idx) for n in nodes if n.level >= 1])
+                if full_frontier_view and len(kept) == len(nodes):
+                    ready_list = self.list_ready_reductions_bottom_up(limit=1)
+                    ready_node = ready_list[0] if ready_list else None
+                else:
+                    ready_node = self._first_ready_reduction_under([(n.level, n.idx) for n in nodes if n.level >= 1])
                 if ready_node is not None:
                     hint = (
                         f"Reduction due: call aura_reduce(level={ready_node.level}, idx={ready_node.idx}, summary=...) "
@@ -1935,9 +1965,22 @@ class AuraStore:
                 "UPDATE nodes SET reduced_summary = ?, reduced_source = ? WHERE level = ? AND idx = ?",
                 (cleaned, source, int(level), int(idx)),
             )
-            updated = self.get_node(level, idx)
-            if updated is not None:
-                self._update_frontier_line_bytes(updated)
+            updated = TreeNode(
+                level=node.level,
+                idx=node.idx,
+                lo_leaf=node.lo_leaf,
+                hi_leaf=node.hi_leaf,
+                session_id=node.session_id,
+                lo_msg_id=node.lo_msg_id,
+                hi_msg_id=node.hi_msg_id,
+                ts_start=node.ts_start,
+                ts_end=node.ts_end,
+                digest=node.digest,
+                anchor_index=node.anchor_index,
+                reduced_summary=cleaned,
+                reduced_source=source,
+            )
+            self._update_frontier_line_bytes(updated)
             self._conn.commit()
             return {
                 "ok": True,
@@ -1945,7 +1988,7 @@ class AuraStore:
                 "span": f"{node.lo_leaf}..{node.hi_leaf}",
                 "source": source,
                 "summary": cleaned,
-                "rendered": updated.render_line() if updated else cleaned,
+                "rendered": updated.render_line(),
             }
 
     # -- Progressive-disclosure zoom (children/descendants -> preview -> full) -

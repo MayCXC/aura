@@ -1840,14 +1840,28 @@ def test_incremental_caching_and_single_query_sql_offload(tmp_path: Path) -> Non
         data_qs = [q for q in sql_log if not q.lstrip().upper().startswith("PRAGMA")]
         assert len(data_qs) == 1, f"Expected 1 stats SQL query, got {len(data_qs)}: {data_qs}"
 
-        # 10. Window-trimmed _project_frontier_prefix trims inside SQLite before loading node_anchors
+        # 10. Window-trimmed _project_frontier_prefix trims in ONE frontier query (no separate straddle probe)
         sql_log.clear()
         st._conn.set_trace_callback(None)
         st.rebalance_frontier()
         st._conn.set_trace_callback(sql_log.append)
         tight_nodes = st._project_frontier_prefix(7, max_bytes=350)
         assert 1 <= len(tight_nodes) < 8
-        assert any("SUM(line_bytes) OVER" in q for q in sql_log), sql_log
+        frontier_qs = [q for q in sql_log if not q.lstrip().startswith("--") and "FROM frontier" in q]
+        assert len(frontier_qs) == 1 and "SUM(line_bytes) OVER" in frontier_qs[0], frontier_qs
+
+        # 11. apply_reduction does NOT re-read nodes after UPDATE; get_children fetches both siblings in ONE query
+        sql_log.clear()
+        res_red = st.apply_reduction(1, 1, "Updated second branch summary", source="main")
+        assert res_red["ok"] is True
+        node_reads = [q for q in sql_log if not q.lstrip().startswith("--") and "FROM nodes" in q]
+        assert len(node_reads) == 1, f"Expected 1 node read in apply_reduction (no post-UPDATE re-read), got {len(node_reads)}: {node_reads}"
+
+        sql_log.clear()
+        lc, rc = st.get_children(2, 0)
+        assert lc is not None and rc is not None and lc.idx == 0 and rc.idx == 1
+        child_reads = [q for q in sql_log if not q.lstrip().startswith("--") and "FROM nodes" in q]
+        assert len(child_reads) == 1, f"Expected 1 range query in get_children, got {len(child_reads)}: {child_reads}"
     finally:
         st._conn.set_trace_callback(None)
         st.close()

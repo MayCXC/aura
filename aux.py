@@ -173,8 +173,7 @@ class AuxSummarizer:
         if not self.available or node.level < 1:
             return False
         cfg = store.config()
-        left = store.get_node(node.level - 1, 2 * node.idx)
-        right = store.get_node(node.level - 1, 2 * node.idx + 1)
+        left, right = store.get_children(node.level, node.idx)
         if left is None or right is None:
             return False
 
