@@ -15,6 +15,7 @@ import sqlite3
 import threading
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
@@ -46,6 +47,7 @@ _NODE_COLS_N = (
 _NON_HUMAN_USER_DISPLAY_KINDS = frozenset({"hidden", "failed_turn", "content_refused", "async_delegation_complete"})
 
 
+@lru_cache(maxsize=1)
 def _hidden_session_sources() -> frozenset[str]:
     """Non-interactive session sources excluded from primary Aura indexing (via Hermes's public ``INTERNAL_LISTING_SOURCES``)."""
     try:
@@ -874,8 +876,9 @@ class AuraStore:
             ).fetchone()
             return self._row_to_node(row) if row is not None else None
 
-    def _upsert_node_anchors(self, level: int, idx: int, anchor_index: Mapping[str, Any]) -> None:
-        self._conn.execute("DELETE FROM node_anchors WHERE level = ? AND idx = ?", (int(level), int(idx)))
+    def _upsert_node_anchors(self, level: int, idx: int, anchor_index: Mapping[str, Any], *, is_new: bool = False) -> None:
+        if not is_new:
+            self._conn.execute("DELETE FROM node_anchors WHERE level = ? AND idx = ?", (int(level), int(idx)))
         rows: list[tuple[int, int, str, int, str, str]] = []
         for kind in _ANCHOR_KINDS:
             items = anchor_index.get(kind) or ()
@@ -889,7 +892,7 @@ class AuraStore:
                 rows,
             )
 
-    def _upsert_node(self, node: TreeNode, *, anchor_uid: Optional[str] = None) -> TreeNode:
+    def _upsert_node(self, node: TreeNode, *, anchor_uid: Optional[str] = None, is_new: bool = False) -> TreeNode:
         turn_count = int(node.anchor_index.get("turn_count") or node.span)
         row = self._conn.execute(
             """
@@ -930,7 +933,7 @@ class AuraStore:
                 anchor_uid,
             ),
         ).fetchone()
-        self._upsert_node_anchors(node.level, node.idx, node.anchor_index)
+        self._upsert_node_anchors(node.level, node.idx, node.anchor_index, is_new=is_new)
         ret_summary = str(row[0]) if row is not None and row[0] is not None else None
         ret_source = str(row[1]) if row is not None and row[1] is not None else None
         effective = (
@@ -954,7 +957,8 @@ class AuraStore:
         )
         if effective.level == 0 and effective.idx == 0:
             self._root_salt_cache = f"{effective.session_id}:{effective.ts_start}"
-        self._update_frontier_line_bytes(effective)
+        if not is_new:
+            self._update_frontier_line_bytes(effective)
         return effective
 
     def _known_uids(self, uids: Sequence[str]) -> set[str]:
@@ -1166,7 +1170,7 @@ class AuraStore:
                 reduced_summary=None,
                 reduced_source=None,
             )
-            self._upsert_node(node, anchor_uid=proj.anchor_uid)
+            self._upsert_node(node, anchor_uid=proj.anchor_uid, is_new=True)
             self._insert_segments(leaf_idx, proj.session_id, proj.segments)
             self._record_ingested_uids(leaf_idx, proj.session_id, proj.row_uids)
             self._append_frontier_leaf(node)
@@ -1317,7 +1321,7 @@ class AuraStore:
                 reduced_summary=None,
                 reduced_source=None,
             )
-            return self._upsert_node(parent)
+            return self._upsert_node(parent, is_new=True)
 
     def get_children(self, level: int, idx: int) -> tuple[Optional[TreeNode], Optional[TreeNode]]:
         """Fetch both binary-tree children ``(level-1, 2*idx)`` and ``(level-1, 2*idx+1)`` in ONE range query."""
@@ -1645,17 +1649,15 @@ class AuraStore:
                         parts.extend(sub)
                         boundary_parts.extend(sub)
                 if boundary_parts:
+                    for bn in self._get_nodes_for_parts(boundary_parts):
+                        loaded[(bn.level, bn.idx)] = bn
+                        sizes[(bn.level, bn.idx)] = bn.line_bytes()
                     for b_lvl, b_idx in boundary_parts:
-                        if b_lvl > 0:
+                        if b_lvl > 0 and (b_lvl, b_idx) not in loaded:
                             bn = self.ensure_parent_node(b_lvl, b_idx, cfg=resolved_cfg)
                             if bn is not None:
                                 loaded[(bn.level, bn.idx)] = bn
                                 sizes[(bn.level, bn.idx)] = bn.line_bytes()
-                    missing_b = [pk for pk in boundary_parts if pk not in loaded]
-                    if missing_b:
-                        for bn in self._get_nodes_for_parts(missing_b):
-                            loaded[(bn.level, bn.idx)] = bn
-                            sizes[(bn.level, bn.idx)] = bn.line_bytes()
             else:
                 valid_nodes = self._get_leaves_range(lo_leaf, hi_leaf)
                 if not valid_nodes:
@@ -3152,6 +3154,7 @@ class AuraStore:
                         if self.ingest_turn(
                             session_id,
                             turn_rows,
+                            skip_cursor_check=True,
                             commit=False,
                             cfg=resolved_cfg,
                             prechecked_known_uids=known_uids,
