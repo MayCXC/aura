@@ -25,6 +25,7 @@ from .extract import (
     clean_text,
     extract_anchors,
     format_date,
+    is_pushed_endogenous_row,
     merge_nodes,
     one_line,
     project_turn,
@@ -306,30 +307,6 @@ class TreeNode:
         return len(self.render_line().encode("utf-8")) + 1
 
 
-def _row_field(row: Any, key: str, default: Any = None) -> Any:
-    if isinstance(row, Mapping):
-        return row.get(key, default)
-    return getattr(row, key, default)
-
-
-def _is_compaction_summary_row(row: Any) -> bool:
-    """True for Hermes compaction handoffs (structured flag or defensive legacy banner prefix)."""
-    if bool(_row_field(row, "compressed_summary", False)) or bool(_row_field(row, "_compressed_summary", False)):
-        return True
-    raw = _row_field(row, "content", "")
-    if isinstance(raw, str) and raw.lstrip().startswith(("[CONTEXT COMPACTION", "[CONTEXT SUMMARY]:")):
-        return True
-    return False
-
-
-def _is_model_only_or_hidden(row: Any) -> bool:
-    dk = str(_row_field(row, "display_kind", "") or "").strip().lower()
-    if dk == "hidden":
-        return True
-    dm = _row_field(row, "display_metadata", None)
-    return isinstance(dm, Mapping) and bool(dm.get("model_only"))
-
-
 def group_message_turns(messages: Sequence[Mapping[str, Any]]) -> list[list[dict[str, Any]]]:
     """Partition an in-memory Hermes message list into logical user turns (used ONLY when persistence is absent).
 
@@ -341,7 +318,7 @@ def group_message_turns(messages: Sequence[Mapping[str, Any]]) -> list[list[dict
     for idx, msg in enumerate(messages):
         if not isinstance(msg, Mapping):
             continue
-        if _is_compaction_summary_row(msg) or _is_model_only_or_hidden(msg):
+        if is_pushed_endogenous_row(msg):
             continue
         role = str(msg.get("role") or "").strip().lower()
         if role == "system":
@@ -2141,7 +2118,7 @@ class AuraStore:
                     out = list(raw_rows)
                     turn_slice: list[Any] = [out[0]]
                     for r in out[1:]:
-                        if _is_compaction_summary_row(r) or _is_model_only_or_hidden(r):
+                        if is_pushed_endogenous_row(r):
                             continue
                         rid = int(getattr(r, "id", 0) or 0)
                         role = str(getattr(r, "role", "") or "").strip().lower()
@@ -3076,7 +3053,7 @@ class AuraStore:
                     turns: list[list[Any]] = []
                     current: list[Any] = []
                     for row in all_rows:
-                        if _is_compaction_summary_row(row) or _is_model_only_or_hidden(row):
+                        if is_pushed_endogenous_row(row):
                             continue
                         rid = int(getattr(row, "id", 0) or 0)
                         role = str(getattr(row, "role", "") or "").strip().lower()

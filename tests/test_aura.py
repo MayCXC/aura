@@ -1334,6 +1334,23 @@ def test_endogenous_kernel_and_effect_typed_indirection(tmp_path: Path) -> None:
         assert "/unrelated/noise.py" not in anchors1
         assert "/repo/fresh.py" in leaf1.anchor_index["files"]
         assert leaf1.anchor_index["errors"] == []
+        # Pulled endogenous calls must NOT leak into anchor_index['actions'] or terse-turn digest!
+        actions1 = leaf1.anchor_index["actions"]
+        assert all(not a.startswith(("aura_zoom", "aura_recall", "session_search")) for a in actions1)
+        assert any(a.startswith("read_file") for a in actions1)
+        assert "aura_zoom" not in leaf1.digest and "aura_recall" not in leaf1.digest
+
+        # Pushed compaction scaffolding rows without compressed_summary flag lie strictly in ker(phi)!
+        pushed_rows = [
+            {
+                "id": 20,
+                "role": "user",
+                "content": "[CONTEXT COMPACTION — AURA MEMORY FRONTIER]\n<🧭🦊🫐🪁🫧🧲>\nL0:0 | secret #777 /repo/echo.py\n</🧭🦊🫐🪁🫧🧲>",
+                "timestamp": 250.0,
+            },
+        ]
+        assert st.ingest_turn("sess-new", pushed_rows) is None
+        assert st.recall("secret", mode="fts", limit=5)["count"] == 0
 
         # Zero FTS5 self-echo across ALL roles (both role=None and role='tool_result'):
         # searching 'quasiparticle' must hit ONLY L0:0 (the primary event), NEVER L0:1 (the search turn)!

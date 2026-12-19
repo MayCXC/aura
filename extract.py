@@ -21,9 +21,11 @@ class ToolEffect(str, Enum):
     """Algebraic effect class separating endogenous views from exogenous world events.
 
     - ``ENDOGENOUS_VIEW``: projections of the memory/session store itself (``aura_zoom``,
-      ``aura_recall``, ``aura_reduce``, ``session_search``). They lie in the kernel of
-      content/anchor extraction so recalled history never self-echoes in FTS5 or
-      re-timestamps old anchors in newest-biased merges.
+      ``aura_recall``, ``session_search``, ``tool_search``, ``tool_describe``), plus
+      ``aura_reduce`` (a state transition whose semantic payload is already indexed directly
+      on its target branch node in ``nodes_fts``). They lie in the kernel of leaf content,
+      anchor, action, and file extraction so recalled history and state-write echoes never
+      re-enter FTS5, ``node_anchors``, or newest-biased merges.
     - ``MUTABLE_LOCAL_READ``: versioned reads of local workspace/skill stores
       (``read_file``, ``search_files``, ``skill_view``). Their address is captured via
       ``tool_call``/``files`` without scraping arbitrary file body lines into ``anchors``.
@@ -750,7 +752,13 @@ def _row_message_uid(row: Any) -> Optional[str]:
     return None
 
 
-def _is_model_only_or_hidden_row(row: Any) -> bool:
+def is_pushed_endogenous_row(row: Any) -> bool:
+    """True for pushed endogenous scaffolding rows (compaction frontiers, hidden/model_only bridges).
+
+    Unifies the pushed half of the Endogenous Kernel (``im(pi_q_push) <= ker(phi)``) across
+    ``extract.py``, ``store.py``, and ``engine.py`` so pushed frontier/compaction blocks never
+    re-enter leaves, ``node_anchors``, or ``segments_fts`` even without ``compressed_summary``.
+    """
     if bool(_row_attr(row, "compressed_summary", False)) or bool(_row_attr(row, "_compressed_summary", False)):
         return True
     dk = str(_row_attr(row, "display_kind", "") or "").strip().lower()
@@ -758,6 +766,10 @@ def _is_model_only_or_hidden_row(row: Any) -> bool:
         return True
     dm = _row_attr(row, "display_metadata", None)
     if isinstance(dm, Mapping) and bool(dm.get("model_only")):
+        return True
+    raw_content = _row_attr(row, "content", None)
+    text = raw_content if isinstance(raw_content, str) else flatten_content(raw_content)
+    if text and text.lstrip().startswith(("[CONTEXT COMPACTION", "[CONTEXT SUMMARY]:")):
         return True
     return False
 
@@ -797,7 +809,7 @@ def project_turn(
     call_id_to_meta: dict[str, tuple[str, dict[str, Any]]] = {}
 
     for idx, row in enumerate(rows):
-        if _is_model_only_or_hidden_row(row):
+        if is_pushed_endogenous_row(row):
             continue
         msg_id = _row_msg_id(row, idx)
         msg_ids.append(msg_id)
@@ -831,10 +843,10 @@ def project_turn(
             for tc_id, tc_name, tc_args in tcalls:
                 if tc_id:
                     call_id_to_meta[tc_id] = (tc_name, tc_args)
-                line, tc_files = _summarize_tool_call(tc_name, tc_args)
-                actions.append(line)
-                files.extend(tc_files)
                 if classify_tool_call(tc_name, tc_args) != ToolEffect.ENDOGENOUS_VIEW:
+                    line, tc_files = _summarize_tool_call(tc_name, tc_args)
+                    actions.append(line)
+                    files.extend(tc_files)
                     # Extract anchors strictly from untruncated args (never from 96-char display preview `line`)
                     tc_anchor_text = _extract_tool_call_anchor_text(tc_name, tc_args)
                     if tc_anchor_text:
@@ -1026,7 +1038,7 @@ def render_preview_rows(rows: Sequence[Any], *, tool_preview_chars: int = 300) -
     lines: list[str] = []
     call_id_to_meta: dict[str, tuple[str, dict[str, Any]]] = {}
     for idx, row in enumerate(rows):
-        if _is_model_only_or_hidden_row(row):
+        if is_pushed_endogenous_row(row):
             continue
         raw_id = _row_msg_id(row, idx)
         role = str(_row_attr(row, "role", "") or "").strip().lower()

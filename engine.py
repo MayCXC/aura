@@ -36,6 +36,7 @@ from .extract import (
     format_tool_indirection,
     is_endogenous_tool_failure,
     is_indirection_stub,
+    is_pushed_endogenous_row,
     one_line,
 )
 from .store import AuraStore, is_non_primary_turn
@@ -45,18 +46,7 @@ logger = logging.getLogger(__name__)
 
 
 def _is_compaction_scaffolding(msg: Any) -> bool:
-    """True for Aura/Hermes compaction handoffs and model_only alternation bridges."""
-    if not isinstance(msg, dict):
-        return False
-    if msg.get("_compressed_summary"):
-        return True
-    dm = msg.get("display_metadata")
-    if isinstance(dm, dict) and bool(dm.get("model_only")):
-        return True
-    raw = msg.get("content")
-    if isinstance(raw, str) and raw.lstrip().startswith(("[CONTEXT COMPACTION", "[CONTEXT SUMMARY]:")):
-        return True
-    return False
+    return isinstance(msg, dict) and is_pushed_endogenous_row(msg)
 
 
 def _align_tail_start(non_system: list[dict[str, Any]], head_end: int, tail_start: int) -> int:
