@@ -631,12 +631,13 @@ class AuraContextEngine(ContextEngine):
             if hi_leaf is None:
                 hi_leaf = store.highest_leaf_for_session(self._session_id)
 
+        total_leaves = store.leaf_count
         if hi_leaf is None:
-            hi_leaf = store.leaf_count - 1 if store.leaf_count > 0 else -1
+            hi_leaf = total_leaves - 1 if total_leaves > 0 else -1
 
         cfg = store.config()
         frontier_budget = cfg.effective_frontier_high(self.context_length)
-        has_in_session_span = hi_leaf >= lo_leaf and store.leaf_count > 0
+        has_in_session_span = hi_leaf >= lo_leaf and total_leaves > 0
         if has_in_session_span:
             frontier_text, reduce_hint = store.render_frontier_with_hint(
                 lo_leaf=lo_leaf,
@@ -669,20 +670,19 @@ class AuraContextEngine(ContextEngine):
         if has_in_session_span:
             span_note = (
                 f"Compacted {len(to_compact)} message(s) into Aura binary tree "
-                f"(leaves {lo_leaf}..{hi_leaf} of {store.leaf_count} total). "
+                f"(leaves {lo_leaf}..{hi_leaf} of {total_leaves} total). "
                 "Use aura_zoom(level, idx, depth?) or aura_recall(query) to inspect any node."
             )
         else:
             span_note = (
                 f"Compacted {len(to_compact)} message(s); all compacted turns are already covered "
-                f"in the Aura Memory Tree system prompt (total leaves: {store.leaf_count}). "
+                f"in the Aura Memory Tree system prompt (total leaves: {total_leaves}). "
                 "Use aura_zoom(level, idx, depth?) or aura_recall(query) to inspect any node."
             )
 
         compact_tag: Optional[str] = None
         if cfg.archive_tag_length > 0:
-            root_leaf = store.get_node(0, 0)
-            root_salt = f"{root_leaf.session_id}:{root_leaf.ts_start}" if root_leaf else "0"
+            root_salt = store.get_root_salt()
             compact_tag = derive_archive_tag(
                 f"{store.db_path}:{root_salt}:compact:{lo_leaf}:{hi_leaf}",
                 length=cfg.archive_tag_length,

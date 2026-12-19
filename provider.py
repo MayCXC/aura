@@ -222,8 +222,7 @@ class AuraMemoryProvider(MemoryProvider):
                 return ""
             tag: Optional[str] = None
             if cfg.archive_tag_length > 0:
-                root_leaf = store.get_node(0, 0)
-                root_salt = f"{root_leaf.session_id}:{root_leaf.ts_start}" if root_leaf else "0"
+                root_salt = store.get_root_salt()
                 seed = f"{store.db_path}:{root_salt}:{self._session_start_leaf}"
                 tag = derive_archive_tag(seed, length=cfg.archive_tag_length)
             return _format_frontier_block(frontier, tag, reduce_hint=reduce_hint)

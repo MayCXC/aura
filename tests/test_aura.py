@@ -1732,3 +1732,126 @@ def test_external_content_fts_triggers_integrity_and_vacuum(tmp_path: Path) -> N
         st.close()
 
 
+def test_incremental_caching_and_single_query_sql_offload(tmp_path: Path) -> None:
+    """Verify incremental config/root-salt caching and single-query SQLite CTE offloads."""
+    from aura.extract import _path_antichain_dedupe
+
+    # 1. Linear-time path-prefix antichain handles ASCII neighbors ('-', '.', '/') cleanly
+    paths = [
+        "/repo/a-b/file.py",
+        "/repo/a.b/file.py",
+        "/repo/a",
+        "/repo/a/sub",
+        "/repo/a/sub/leaf.py",
+        "/repo/a/other.py",
+    ]
+    anti = _path_antichain_dedupe(paths, limit=10)
+    assert "/repo/a" not in anti and "/repo/a/sub" not in anti
+    assert set(anti) == {"/repo/a-b/file.py", "/repo/a.b/file.py", "/repo/a/sub/leaf.py", "/repo/a/other.py"}
+
+    # 2. Incremental store.config() cache (same-conn invalidation, cross-conn invalidation, yaml mtime invalidation)
+    home = tmp_path / "hermes_home"
+    home.mkdir()
+    cfg_yaml = home / "config.yaml"
+    cfg_yaml.write_text("aura:\n  node_max_bytes: 400\n", encoding="utf-8")
+
+    st = AuraStore(hermes_home=home)
+    st2 = AuraStore(hermes_home=home)
+    try:
+        assert st.config().node_max_bytes == 400
+        # Repeated config() hits cache with ZERO config_overrides SELECTs
+        sql_log: list[str] = []
+        st._conn.set_trace_callback(sql_log.append)
+        assert st.config().node_max_bytes == 400
+        assert not any("config_overrides" in q for q in sql_log), sql_log
+
+        # Local override invalidates immediately
+        st.write_config_overrides({"node_max_bytes": 600})
+        assert st.config().node_max_bytes == 600
+
+        # Cross-connection override invalidates via PRAGMA data_version
+        st2.write_config_overrides({"node_max_bytes": 700})
+        assert st.config().node_max_bytes == 700
+
+        # Clear DB override and verify YAML edit invalidates via stat(mtime_ns, size)
+        st.write_config_overrides({"node_max_bytes": None})
+        assert st.config().node_max_bytes == 400
+        cfg_yaml.write_text("aura:\n  node_max_bytes: 550\n  anchor_budget: 16\n", encoding="utf-8")
+        assert st.config().node_max_bytes == 550 and st.config().anchor_budget == 16
+
+        # 3. Populate 8 leaves + L1/L2/L3 branches so we can verify SQLite query counts
+        st._conn.set_trace_callback(None)
+        for k in range(8):
+            st.ingest_turn(
+                "sess-sql",
+                [
+                    {"id": k * 2 + 1, "role": "user", "content": f"Fix quantum widget #{k + 10} in /app/mod_{k}.py", "message_uid": f"su-{k}-1", "timestamp": 100.0 + k},
+                    {"id": k * 2 + 2, "role": "assistant", "content": f"Resolved quantum widget #{k + 10} cleanly", "message_uid": f"su-{k}-2", "timestamp": 100.5 + k},
+                ],
+            )
+        st.ensure_parent_node(2, 0)
+        st.ensure_parent_node(2, 1)
+        st.apply_reduction(1, 0, "Resolved early quantum drift", source="main")
+
+        # 4. get_root_salt(): 0 SQL queries after warm-up (already populated when leaf 0 inserted!)
+        sql_log.clear()
+        st._conn.set_trace_callback(sql_log.append)
+        salt = st.get_root_salt()
+        assert salt == "sess-sql:100.0"
+        assert sql_log == [], f"Expected 0 SQL queries on cached root salt, got: {sql_log}"
+
+        # 5. _recall_fts (with anchors + summaries + segments) runs in ONE SQLite query
+        sql_log.clear()
+        rec_fts = st.recall("quantum #10", mode="fts", limit=5)
+        assert rec_fts["ok"] and rec_fts["count"] >= 2
+        select_qs = [q for q in sql_log if q.lstrip().upper().startswith(("WITH", "SELECT"))]
+        assert len(select_qs) == 1, f"Expected 1 unified CTE query for _recall_fts, got {len(select_qs)}: {select_qs}"
+
+        # 6. _recall_regex (summaries + segments) runs in ONE SQLite query
+        sql_log.clear()
+        rec_rx = st.recall(r"quantum\s+widget", mode="regex", limit=5)
+        assert rec_rx["ok"] and rec_rx["count"] >= 2
+        select_qs = [q for q in sql_log if q.lstrip().upper().startswith(("WITH", "SELECT"))]
+        assert len(select_qs) == 1, f"Expected 1 unified CTE query for _recall_regex, got {len(select_qs)}: {select_qs}"
+
+        # 7. find_focus_nodes (MATERIALIZED nodes_fts + NOT EXISTS branch anchors) runs in ONE main query
+        sql_log.clear()
+        f_nodes = st.find_focus_nodes("quantum #10", before_leaf=8, limit=2)
+        assert len(f_nodes) >= 1
+        main_qs = [
+            q for q in sql_log
+            if not q.lstrip().startswith("--") and ("nodes_fts" in q or "node_anchors na" in q)
+        ]
+        assert len(main_qs) == 1, f"Expected 1 unified query for find_focus_nodes, got {len(main_qs)}: {main_qs}"
+        assert "fts_hits AS MATERIALIZED" in main_qs[0]
+
+        # 8. zoom(level=2, idx=0, depth=1) fetches existing L1 children in ONE range query (not per-child get_node)
+        sql_log.clear()
+        z = st.zoom(2, 0, depth=1)
+        assert z["ok"] and len(z["children"]) == 2
+        node_selects = [q for q in sql_log if "FROM nodes" in q and "node_anchors" not in q]
+        # 1 for parent L2:0 + 1 batch range query for children L1:0..1
+        assert len(node_selects) == 2, f"Expected 2 node selects (parent + range), got {len(node_selects)}: {node_selects}"
+
+        # 9. stats() runs ONE data query (leaf_count folded into CTE) + PRAGMA user_version
+        sql_log.clear()
+        stats = st.stats()
+        assert stats["leaves"] == 8
+        data_qs = [q for q in sql_log if not q.lstrip().upper().startswith("PRAGMA")]
+        assert len(data_qs) == 1, f"Expected 1 stats SQL query, got {len(data_qs)}: {data_qs}"
+
+        # 10. Window-trimmed _project_frontier_prefix trims inside SQLite before loading node_anchors
+        sql_log.clear()
+        st._conn.set_trace_callback(None)
+        st.rebalance_frontier()
+        st._conn.set_trace_callback(sql_log.append)
+        tight_nodes = st._project_frontier_prefix(7, max_bytes=350)
+        assert 1 <= len(tight_nodes) < 8
+        assert any("SUM(line_bytes) OVER" in q for q in sql_log), sql_log
+    finally:
+        st._conn.set_trace_callback(None)
+        st.close()
+        st2.close()
+
+
+

@@ -171,19 +171,22 @@ def _parse_yaml_file(cfg_path: Path) -> dict[str, Any]:
         return {}
 
 
+def hermes_config_path(hermes_home: Optional[str | Path] = None) -> Optional[Path]:
+    """Return the profile-scoped Hermes ``config.yaml`` path without reading it."""
+    if hermes_home is not None:
+        return Path(hermes_home) / "config.yaml"
+    try:
+        from hermes_constants import get_hermes_home
+
+        return Path(get_hermes_home()) / "config.yaml"
+    except Exception:
+        return None
+
+
 def load_hermes_config_dict(hermes_home: Optional[str | Path] = None) -> dict[str, Any]:
     """Read the profile's Hermes ``config.yaml`` strictly scoped to ``hermes_home`` (or active profile)."""
-    explicit_home = hermes_home is not None
-    resolved_home: Optional[Path] = Path(hermes_home) if explicit_home else None
-    if resolved_home is None:
-        try:
-            from hermes_constants import get_hermes_home
-
-            resolved_home = Path(get_hermes_home())
-        except Exception:
-            resolved_home = None
-    if resolved_home is not None:
-        cfg_path = resolved_home / "config.yaml"
+    cfg_path = hermes_config_path(hermes_home)
+    if cfg_path is not None:
         if not cfg_path.is_file():
             return {}
         try:

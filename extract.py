@@ -574,26 +574,32 @@ def _path_antichain_dedupe(items: Iterable[str], limit: int) -> list[str]:
 
     If a node already contains ``/a/b/file.py``, keeping its subsumed directory prefix ``/a/b``
     adds zero substring-search coverage (``H(p_short | p_long) = 0``) while consuming finite
-    ``anchor_budget`` slots. Subsumption runs before applying ``limit`` so redundant prefixes
-    never evict distinct anchors.
+    ``anchor_budget`` slots. Runs in ``O(total path segments)`` linear time via a strict
+    ancestor-directory set before applying ``limit`` so redundant prefixes never evict distinct anchors.
     """
     unique: list[str] = []
     seen: set[str] = set()
+    subsumed_prefixes: set[str] = set()
     for item in items:
         s = item.strip()
         if not s or s in seen:
             continue
         seen.add(s)
         unique.append(s)
-
-    path_norms = [s.rstrip("/") for s in unique if _is_path_anchor(s)]
-    out: list[str] = []
-    for s in unique:
         if _is_path_anchor(s):
             norm = s.rstrip("/")
-            prefix = norm + "/"
-            if any(other != norm and other.startswith(prefix) for other in path_norms):
-                continue
+            pos = norm.rfind("/")
+            while pos > 0:
+                parent = norm[:pos]
+                if parent in subsumed_prefixes:
+                    break
+                subsumed_prefixes.add(parent)
+                pos = norm.rfind("/", 0, pos)
+
+    out: list[str] = []
+    for s in unique:
+        if _is_path_anchor(s) and s.rstrip("/") in subsumed_prefixes:
+            continue
         out.append(s)
         if len(out) >= limit:
             break
