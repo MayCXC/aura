@@ -80,31 +80,31 @@ Compaction trigger thresholds are read directly from Hermes's standard
 
 ### Design Model
 
-Aura's storage, folding, caching, and prompt framing follow a four-layer dependency pipeline:
+Aura's storage, folding, caching, and prompt framing follow four layers:
 
 #### 1. Input Partition & Endogenous Kernel
 
-Because Aura unifies `MemoryProvider` and `ContextEngine` over one session store, each turn $`x_n`$ is a closed-loop **feedback product**:
+Because Aura serves both `MemoryProvider` and `ContextEngine` over one store, each turn $`x_n`$ is a closed-loop **feedback product**:
 
 ```math
 x_n = e_n \;\Vert\; \pi_q(\mathcal{T}_n)
 ```
 
-where $`e_n`$ contains exogenous events (user requests, assistant decisions, external observations and side effects) and $`\pi_q(\mathcal{T}_n)`$ is an endogenous projection of Aura's own state — pushed (`system_prompt_block`, `[CONTEXT COMPACTION ...]`, `<memory-context>`) or pulled (`aura_zoom`, `aura_recall`, `aura_reduce`, `session_search`).
+where $`e_n`$ is exogenous turn activity (user prompts, assistant replies, external observations, side effects) and $`\pi_q(\mathcal{T}_n)`$ is an endogenous projection of Aura's own state — pushed (`system_prompt_block`, `[CONTEXT COMPACTION ...]`, `<memory-context>`) or pulled (`aura_zoom`, `aura_recall`, `aura_reduce`, `session_search`).
 
-Every tool output $`y`$ is classified by conditional entropy $`H(y \mid \mathcal{T}_n, \mathcal{S}_t)`$ and store mutability (`ToolEffect` in `extract.py`):
+Tool outputs and scaffolding rows partition into three effect classes (`ToolEffect` and `is_pushed_endogenous_row` in `extract.py`):
 
-- **`ENDOGENOUS_VIEW`** ($`H(y \mid \mathcal{T}_n) = 0`$ read projections — `aura_zoom`, `aura_recall`, `session_search`, `tool_search`, `tool_describe` — plus `aura_reduce`, whose write payload is already indexed directly on its target branch node in `nodes_fts`, and deferred `tool_call` bridges whose nested calls are all endogenous): mapped together with pushed compaction/scaffolding rows (`is_pushed_endogenous_row`) into the **Endogenous Kernel** ($`\mathrm{im}(\pi_{q,\mathrm{push}} \cup \pi_{q,\mathrm{pull}}) \subseteq \ker(\phi_{\mathrm{data}})`$). Excluded from `node_anchors` (including `actions` and `files`), terse-turn `digest`, `segments_fts` (`tool_call` and `tool_result`, except failed calls), and working-state error scans so FTS5 stays echo-free, bounded merges retain true primary event ages, and previews emit compact coordinate pointers.
-- **`MUTABLE_LOCAL_READ`** ($`H(y \mid \mathcal{S}_t) = 0`$, mutable workspace/skill stores: `read_file`, `search_files`, `skill_view`, `skills_list`): records store addresses via `tool_call` and `files` without scraping arbitrary raw file bodies into `node_anchors`.
-- **`EXOGENOUS_OBSERVATION`** (external or stateful observations and side effects: `terminal`, `process_manage`, web/browser/MCP/writes): indexed in full as primary world state, respecting Hermes's wire contracts (`<untrusted_tool_result>` unwrapping, benign `exit_code_meaning`, and `guardrail_refusal: true`).
+- **Endogenous kernel** ($`\mathrm{im}(\pi_{q,\mathrm{push}} \cup \pi_{q,\mathrm{pull}}) \subseteq \ker(\phi_{\mathrm{data}})`$): pushed compaction/scaffolding rows, read-only memory/catalog views (`aura_zoom`, `aura_recall`, `session_search`, `tool_search`, `tool_describe`), `aura_reduce` (indexed directly on its target branch node in `nodes_fts`), and deferred `tool_call` batches whose nested calls are all endogenous. Excluded from leaf anchors, actions, files, digests, FTS5 segments (except tool failures), and working-state error scans.
+- **`MUTABLE_LOCAL_READ`** (`read_file`, `search_files`, `skill_view`, `skills_list`): indexes tool addresses and touched paths without scraping raw file bodies into `node_anchors`.
+- **`EXOGENOUS_OBSERVATION`** (`terminal`, `process_manage`, web/browser/MCP/writes): indexed in full as primary world state, unwrapping `<untrusted_tool_result>` envelopes and honoring `exit_code_meaning` and `guardrail_refusal`.
 
-Anchor extraction runs strictly **before** lossy display truncation on token-bounded scan windows, strips full URLs before path/SHA matching, and enforces a **maximal path-prefix antichain** on both leaves and `merge_nodes` (dropping any directory prefix subsumed by a deeper path on the same node, where $`H(p_{\mathrm{short}} \mid p_{\mathrm{long}}) = 0`$).
+Extracted paths on each node and merge form a maximal path-prefix antichain (dropping directory prefixes subsumed by deeper paths on the same node).
 
 #### 2. Binary-Tree Antichain, Decay Law & Submodular Recall
 
-Given primary leaves indexed at true event age $`a \in [1, T]`$, Aura maintains an active frontier in SQLite (`frontier(lo_leaf, hi_leaf, level, idx, line_bytes)`) as a **strict binary-tree antichain**: no node is an ancestor or descendant of another, and every leaf $`0 \dots T - 1`$ is covered by exactly one node $`L_{l, i}`$ spanning $`[i \cdot 2^l,\; (i + 1) \cdot 2^l)`$.
+Leaves are indexed at event age $`a \in [1, T]`$. The active frontier in SQLite (`frontier(lo_leaf, hi_leaf, level, idx, line_bytes)`) is a **binary-tree antichain**: every leaf $`0 \dots T - 1`$ is covered by exactly one node $`L_{l, i}`$ spanning $`[i \cdot 2^l,\; (i + 1) \cdot 2^l)`$.
 
-Under a fixed token budget $`\int_1^T \frac{da}{s(a)} = K`$ and a power-law recall prior $`w(a) \propto a^{-p}`$, minimizing expected temporal resolution bit-loss over continuous node span $`s(a)`$ gives:
+Under a fixed token budget $`\int_1^T \frac{da}{s(a)} = K`$ and recall prior $`w(a) \propto a^{-p}`$, minimizing expected temporal resolution bit-loss over continuous span $`s(a)`$ yields:
 
 ```math
 \frac{\partial}{\partial s(a)} \left[ w(a)\log_2 s(a) + \lambda \frac{1}{s(a)} \right] = 0
@@ -112,51 +112,42 @@ Under a fixed token budget $`\int_1^T \frac{da}{s(a)} = K`$ and a power-law reca
 s^{\star}(a) = \frac{\lambda \ln 2}{w(a)} \propto a^p
 ```
 
-Three structural properties determine the discrete folding rule:
-
-- **Scale invariance** ($`p = 1`$): Age $`a`$ and half-span $`2^l`$ share units of turns, making $`a / 2^l`$ the unique dimensionless ratio as $`T \to \infty`$ (equal detail per logarithmic decade, $`\max(\mathrm{span}/\mathrm{age}) \le 1`$).
-- **Newest-leaf aging**: Measuring each aligned sibling pair $`(l, i) + (l, i + 1)`$ ($`i`$ even) from its newest leaf $`(i + 2) \cdot 2^l - 1`$ yields the due score:
+The discrete folding rule uses scale-invariant aging ($`p = 1`$) measured from each aligned sibling pair's newest leaf $`(i + 2)\cdot 2^l - 1`$ ($`i`$ even):
 
 ```math
-d(l, i) = \frac{T + 1}{2^l} - i = \frac{(T + 1) - i \cdot 2^l}{2^l}
+d(l, i) = \frac{T + 1}{2^l} - i
 ```
 
-- **Dyadic batch hysteresis** ($`r = \tfrac{1}{2}`$): New turns append to `frontier` in $`O(1)`$ time. When byte total exceeds $`H`$ (`frontier_high_bytes`), an $`O(F \log F)`$ binary heap (`heapq`, ties broken oldest-first) folds highest-due pairs down to $`r H`$ (`frontier_low_ratio`), keeping the rendered prefix byte-stable between batch folds. Both `[0..S)` and `[S..C)` use the same merger.
-- **Parameter-free stratified submodular recall**: Because tool segments are $`10\times\text{–}35\times`$ shorter than assistant prose, `aura_recall` ranks candidates strictly within each homogeneous channel $`c \in \{\mathrm{anchor}, \mathrm{summary}, \mathrm{assistant}, \mathrm{user}, \mathrm{tool\_result}, \mathrm{tool\_call}\}`$ (`PARTITION BY role`, eliminating cross-role BM25 length distortion) and selects hits greedily under logarithmic diminishing returns across both channel and leaf:
+New leaves append in $`O(1)`$. When frontier bytes exceed `frontier_high_bytes` ($`H`$), an $`O(F \log F)`$ heap folds highest-due sibling pairs down to `frontier_low_ratio` ($`\tfrac{1}{2}H`$), keeping the prompt prefix stable between batch folds across both `[0..S)` and `[S..C)`.
+
+`aura_recall` ranks candidates within each homogeneous channel $`c \in \{\mathrm{anchor}, \mathrm{summary}, \mathrm{assistant}, \mathrm{user}, \mathrm{tool\_result}, \mathrm{tool\_call}\}`$ (`PARTITION BY role`) and selects hits greedily under logarithmic diminishing returns across channel and leaf:
 
 ```math
 \Delta U(h \mid S) = \frac{1}{r_c(h)\,(1 + n_c(S))\,(1 + n_{\ell}(S))}
 ```
 
-This unifies anchor boosting, chapter-summary coverage, role diversity, and per-leaf diversity in one zero-quota objective across both FTS5 and regex modes.
-
 #### 3. Prefix-Cache Economics
 
-For a session growing by $`\Delta`$ tokens per turn above a cached base prefix $`P_0`$ (cached-read ratio $`\alpha`$, cache-write surcharge $`\beta`$, compaction LLM cost $`C_{\mathrm{compact}}`$, and expected post-compaction lookup cost $`C_{\mathrm{zoom}}`$ per cycle), minimizing amortized input cost per turn over cycle length $`N = (W - P_0) / \Delta`$ gives the KV-cache compaction window:
+For a session growing by $`\Delta`$ tokens per turn above a cached base prefix $`P_0`$ (cached-read ratio $`\alpha`$, cache-write surcharge $`\beta`$, compaction cost $`C_{\mathrm{compact}}`$, expected post-compaction lookup cost $`C_{\mathrm{zoom}}`$), minimizing amortized input cost per turn over cycle length $`N = (W - P_0) / \Delta`$ gives:
 
 ```math
 W^{\star} - P_0 = \sqrt{\frac{2 \left((1 + \beta) P_0 + (C_{\mathrm{compact}} + C_{\mathrm{zoom}}) / c_{\mathrm{in}}\right) \Delta}{\alpha}}
 ```
 
-Deterministic SQLite folding sets $`C_{\mathrm{compact}} = 0`$, leaving only the prefix rebuild and subsequent `aura_zoom` lookups (informing Hermes's `compression:` threshold without overriding it).
+Deterministic SQLite folding sets $`C_{\mathrm{compact}} = 0`$.
 
-For replacing a completed tool result $`r`$ (size $`s_r`$, pointer stub size $`b_r`$, suffix mass $`T_{\mathrm{after}}`$, remaining turns $`k`$), the net expected token change is:
+Replacing a completed tool result $`r`$ (size $`s_r`$, pointer size $`b_r`$, suffix mass $`T_{\mathrm{after}}`$, remaining turns $`k`$) changes expected token cost by:
 
 ```math
 \Delta J_{\mathrm{indirect}}(r) = \mathbf{1}_{\mathrm{warm}}(1 + \beta - \alpha)\,T_{\mathrm{after}} + p_{\mathrm{reread}}(r)\,C_{\mathrm{refetch}}(r) - \left(\mathbf{1}_{\mathrm{cold}}(1 + \beta) + (k - \mathbf{1}_{\mathrm{cold}})\alpha\right)(s_r - b_r)
 ```
 
-Evaluating $`\Delta J_{\mathrm{indirect}}(r) < 0`$ gives a two-regime policy:
-
-- **Warm KV cache** ($`\mathbf{1}_{\mathrm{warm}} = 1`$): mid-history edits invalidate $`T_{\mathrm{after}}`$ at $`\sim 9\times`$ relative cost, so live `messages[]` stays append-only (`prune_tool_results_only(cold_cache=False)` is an identity no-op).
-- **Zero-cache-break boundaries** ($`\mathbf{1}_{\mathrm{warm}} = 0`$: completed turns in `compress()`'s carried tail strictly before the active user turn, and `cold_cache=True` in `prune_tool_results_only()` strictly before `turn_start` and `protect_last_n`): lossless pointers (`ENDOGENOUS_VIEW` or already-spilled `cache/pruned` / `cache/web` / `spillover` outputs) saving at least `cold_prune_min_reclaim_bytes` commit atomically via public `persistence.conversation.messages` with zero sidecar files outside SQLite.
+- **Warm cache** ($`\mathbf{1}_{\mathrm{warm}} = 1`$): live `messages[]` stays append-only (`prune_tool_results_only(cold_cache=False)` makes no mid-history edits).
+- **Zero-cache-break boundaries** ($`\mathbf{1}_{\mathrm{warm}} = 0`$: completed turns in `compress()`'s carried tail before the active turn, and `cold_cache=True` before `turn_start` and `protect_last_n`): lossless pointers (`ENDOGENOUS_VIEW` and existing `cache/pruned` / `cache/web` / `spillover` references saving at least `cold_prune_min_reclaim_bytes`) commit atomically via `persistence.conversation.messages`.
 
 #### 4. Archive Framing
 
-To isolate passive archived text from active instructions while matching Hermes's `<tag>...</tag>` section convention (`<available_skills>`):
-
-- **Channel-separated XML boundaries**: `[0..S)`, `[S..C)`, and `aux_summary` reference context pair plain-English archival rules ($`D_{\mathrm{KL}} \to 0`$) with a deterministic, locally salted XML emoji delimiter (`<K>...</K>`, $`\langle K, \mathcal{M}_{\mathrm{prose}} \rangle_{W_E} \to 0`$, configurable via `archive_tag_length`; `0` emits tag-free plain prose for pure SSMs) and a neutral closing return line. Active prompts such as `aura_reduce` hints always appear strictly outside `</K>`, and raw transcript tokens inside `aura.db` remain unmangled.
-- **Grammatical, superseding reductions**: When `aux_summary` is enabled, merged branch summaries are single grammatical English sentences that replace superseded decisions with the latest settled state.
+Archived spans (`[0..S)`, `[S..C)`, and `aux_summary` context) pair plain-English archive instructions with a deterministic, locally salted XML emoji delimiter (`<K>...</K>`, configurable via `archive_tag_length`; `0` omits tags). Active prompts such as `aura_reduce` hints are placed outside `</K>`. When `aux_summary` is enabled, merged branch nodes receive single-sentence summaries reflecting the latest settled state.
 
 ## References & Influences:
 
