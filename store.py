@@ -1264,8 +1264,11 @@ class AuraStore:
             if existing is not None:
                 return existing
             resolved_cfg = cfg if cfg is not None else self.config()
-            left = self.ensure_parent_node(level - 1, 2 * idx, cfg=resolved_cfg)
-            right = self.ensure_parent_node(level - 1, 2 * idx + 1, cfg=resolved_cfg)
+            left, right = self.get_children(level, idx)
+            if left is None:
+                left = self.ensure_parent_node(level - 1, 2 * idx, cfg=resolved_cfg)
+            if right is None:
+                right = self.ensure_parent_node(level - 1, 2 * idx + 1, cfg=resolved_cfg)
             if left is None or right is None:
                 return None
             merged_text, merged_index = merge_nodes(
