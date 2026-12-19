@@ -961,6 +961,7 @@ class AuraStore:
             rows,
             node_max_bytes=resolved_cfg.node_max_bytes,
             anchor_budget=resolved_cfg.anchor_budget,
+            tool_preview_chars=resolved_cfg.tool_preview_chars,
         )
         if proj.lo_msg_id == 0 and proj.hi_msg_id == 0 and not proj.segments:
             return None
@@ -1577,6 +1578,63 @@ class AuraStore:
             break
         return out
 
+    def render_frontier_with_hint(
+        self,
+        *,
+        lo_leaf: int = 0,
+        hi_leaf: Optional[int] = None,
+        max_bytes: Optional[int] = None,
+        context_length: int = 0,
+        include_reduce_hint: bool = True,
+        read_only: bool = False,
+    ) -> tuple[str, str]:
+        """Render ``(passive_frontier_lines, active_reduce_hint)`` separately.
+
+        Keeping the active ``aura_reduce`` prompt outside the passive ``<K>...</K>`` archive
+        box prevents active maintenance instructions from colliding with the passive-data rule.
+        """
+        cfg = self.config()
+        budget = max_bytes if max_bytes is not None else cfg.effective_frontier_high(context_length)
+        with self._lock:
+            total = self.leaf_count
+            if total == 0:
+                return "", ""
+            end = (total - 1) if hi_leaf is None else min(hi_leaf, total - 1)
+            if end < lo_leaf:
+                return "", ""
+
+            if lo_leaf == 0 and read_only:
+                nodes = self._project_frontier_prefix(end)
+            elif lo_leaf == 0 and end == total - 1:
+                self.fold_frontier(context_length=context_length, cfg=cfg)
+                nodes = self.get_frontier_nodes()
+            else:
+                nodes = self._fit_span_parts(lo_leaf, end, budget, cfg=cfg)
+
+            if not nodes:
+                return "", ""
+
+            lines = [n.render_line() for n in nodes]
+            used = 0
+            kept_rev: list[str] = []
+            for line in reversed(lines):
+                b = len(line.encode("utf-8")) + 1
+                if kept_rev and used + b > budget:
+                    break
+                kept_rev.append(line)
+                used += b
+            kept = list(reversed(kept_rev))
+
+            hint = ""
+            if include_reduce_hint and not cfg.aux_summary:
+                ready_node = self._first_ready_reduction_under([(n.level, n.idx) for n in nodes if n.level >= 1])
+                if ready_node is not None:
+                    hint = (
+                        f"Reduction due: call aura_reduce(level={ready_node.level}, idx={ready_node.idx}, summary=...) "
+                        f"to write a concise summary line for turns {ready_node.lo_leaf}..{ready_node.hi_leaf}."
+                    )
+            return "\n".join(kept), hint
+
     def render_frontier(
         self,
         *,
@@ -1588,47 +1646,17 @@ class AuraStore:
         read_only: bool = False,
     ) -> str:
         """Render the chronological binary-tree frontier covering ``[lo_leaf, hi_leaf]``."""
-        cfg = self.config()
-        budget = max_bytes if max_bytes is not None else cfg.effective_frontier_high(context_length)
-        with self._lock:
-            total = self.leaf_count
-            if total == 0:
-                return ""
-            end = (total - 1) if hi_leaf is None else min(hi_leaf, total - 1)
-            if end < lo_leaf:
-                return ""
-
-            if lo_leaf == 0 and read_only:
-                nodes = self._project_frontier_prefix(end)
-            elif lo_leaf == 0 and end == total - 1:
-                self.fold_frontier(context_length=context_length, cfg=cfg)
-                nodes = self.get_frontier_nodes()
-            else:
-                nodes = self._fit_span_parts(lo_leaf, end, budget, cfg=cfg)
-
-            if not nodes:
-                return ""
-
-            lines = [n.render_line() for n in nodes]
-            # Final hard byte guard (keep newest lines if even maximal dyadic roots exceed tiny cap)
-            used = 0
-            kept_rev: list[str] = []
-            for line in reversed(lines):
-                b = len(line.encode("utf-8")) + 1
-                if kept_rev and used + b > budget:
-                    break
-                kept_rev.append(line)
-                used += b
-            kept = list(reversed(kept_rev))
-
-            if include_reduce_hint and not cfg.aux_summary:
-                ready_node = self._first_ready_reduction_under([(n.level, n.idx) for n in nodes if n.level >= 1])
-                if ready_node is not None:
-                    kept.append(
-                        f"[reduction due: call aura_reduce(level={ready_node.level}, idx={ready_node.idx}, summary=...) "
-                        f"to write a concise summary line for turns {ready_node.lo_leaf}..{ready_node.hi_leaf}]"
-                    )
-            return "\n".join(kept)
+        body, hint = self.render_frontier_with_hint(
+            lo_leaf=lo_leaf,
+            hi_leaf=hi_leaf,
+            max_bytes=max_bytes,
+            context_length=context_length,
+            include_reduce_hint=include_reduce_hint,
+            read_only=read_only,
+        )
+        if not body:
+            return ""
+        return f"{body}\n{hint}" if hint else body
 
     def _first_ready_reduction_under(self, parts: Sequence[tuple[int, int]]) -> Optional[TreeNode]:
         """Return the lowest-level ready unreduced node strictly under ``parts`` via native ``VALUES`` CTE."""
@@ -2150,6 +2178,57 @@ class AuraStore:
             "zoom_hint": f"aura_zoom(level={int(lvl)}, idx={int(i)})",
         }
 
+    _CHANNEL_TIE_PRIORITY: dict[str, int] = {
+        "anchor": 6,
+        "summary": 5,
+        "assistant": 4,
+        "user": 3,
+        "tool_result": 2,
+        "tool_call": 1,
+    }
+
+    @classmethod
+    def _select_submodular_hits(
+        cls,
+        candidates: Sequence[tuple[str, int, int, dict[str, Any]]],
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Parameter-free greedy maximizer of submodular ``(channel, leaf)`` coverage utility.
+
+        Each candidate is ``(channel, within_channel_rank, leaf_coord, hit_dict)`` where
+        ``within_channel_rank >= 1`` is strictly scale-invariant (eliminating cross-role BM25
+        document-length distortion). Marginal utility:
+            ``Delta U(h | S) = 1 / (r_c(h) * (1 + n_c(S)) * (1 + n_leaf(S)))``
+        with deterministic semantic tie-break ``anchor > summary > assistant > user > tool_result > tool_call``
+        and recency (newest leaf).
+        """
+        if not candidates or limit <= 0:
+            return []
+        chosen: list[dict[str, Any]] = []
+        used: set[int] = set()
+        role_cnt: dict[str, int] = {}
+        leaf_cnt: dict[int, int] = {}
+        prio_map = cls._CHANNEL_TIE_PRIORITY
+        while len(chosen) < limit:
+            best_score: Optional[tuple[float, int, int]] = None
+            best_idx: Optional[int] = None
+            for i, (ch, r_c, l_coord, _hit) in enumerate(candidates):
+                if i in used:
+                    continue
+                marginal = 1.0 / (max(1, r_c) * (1 + role_cnt.get(ch, 0)) * (1 + leaf_cnt.get(l_coord, 0)))
+                score = (marginal, prio_map.get(ch, 0), l_coord)
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_idx = i
+            if best_idx is None:
+                break
+            used.add(best_idx)
+            ch, _r_c, l_coord, hit = candidates[best_idx]
+            role_cnt[ch] = role_cnt.get(ch, 0) + 1
+            leaf_cnt[l_coord] = leaf_cnt.get(l_coord, 0) + 1
+            chosen.append(hit)
+        return chosen
+
     def _recall_fts(
         self,
         query: str,
@@ -2176,34 +2255,35 @@ class AuraStore:
             chosen = branch_rows if branch_rows else node_rows
             return [self._format_node_hit(nr) for nr in chosen[:limit]]
 
-        hits: list[dict[str, Any]] = []
+        candidates: list[tuple[str, int, int, dict[str, Any]]] = []
 
-        # Channel 1: exact anchor boost when query names technical identifiers (#PR, SHA, path, Error)
+        # Channel 1: exact anchor matches when query contains technical identifiers (#PR, SHA, path, Error)
         if role is None:
             q_anchors = extract_anchors(query, limit=4)
             if q_anchors:
-                anchor_budget = max(1, min(3, limit // 3))
-                hits.extend(self._recall_anchor(query, scope_lo, scope_hi, anchor_budget, tokens=q_anchors))
+                for r_idx, ah in enumerate(
+                    self._recall_anchor(query, scope_lo, scope_hi, limit, tokens=q_anchors),
+                    start=1,
+                ):
+                    candidates.append(("anchor", r_idx, int(ah["leaf_idx"]), ah))
 
-        # Channel 2: single-query chapter + leaf node hits (branches ranked first in SQL — zero Python set dedup)
+        # Channel 2: branch chapter summaries (level >= 1; leaf digests only backfill if sparse)
         all_node_rows: list[tuple[Any, ...]] = []
         if role is None and fts_expr:
             all_node_rows = self._run_node_fts(fts_expr, scope_lo, scope_hi, limit, min_level=0, prefer_branches=True)
             if not all_node_rows and or_expr and or_expr != fts_expr:
                 all_node_rows = self._run_node_fts(or_expr, scope_lo, scope_hi, limit, min_level=0, prefer_branches=True)
-        branch_node_hits = [self._format_node_hit(nr) for nr in all_node_rows if int(nr[0]) >= 1]
-        node_reserve = max(1, limit // 4) if (role is None and fts_expr and limit >= 3) else 0
-        reserved_nodes = branch_node_hits[:node_reserve]
+        branch_rank = 0
+        for nr in all_node_rows:
+            if int(nr[0]) >= 1:
+                branch_rank += 1
+                candidates.append(("summary", branch_rank, int(nr[3]), self._format_node_hit(nr)))
 
-        # Channel 3: diverse segment hits via SQLite window functions + direct frontier range JOIN
-        seg_cap = max(0, limit - len(hits) - len(reserved_nodes))
+        # Channel 3: role-stratified segment FTS5 (within-role BM25 rank eliminates cross-role length bias)
         single_leaf_scope = scope_lo is not None and scope_hi is not None and scope_lo == scope_hi
-        max_per_leaf = limit if single_leaf_scope else 2
-        fetch_cap = seg_cap + len(reserved_nodes)
+        dedupe_partition = "role, msg_id" if single_leaf_scope else "role, leaf_idx"
 
         def _run_seg_query(expr: str) -> list[tuple[Any, ...]]:
-            if fetch_cap <= 0:
-                return []
             where = ["segments_fts MATCH ?"]
             params: list[Any] = [expr]
             if scope_lo is not None and scope_hi is not None:
@@ -2212,7 +2292,7 @@ class AuraStore:
             if role is not None:
                 where.append("s.role = ?")
                 params.append(role)
-            params.extend([max_per_leaf, fetch_cap])
+            params.append(limit)
             sql = f"""
                 WITH fts_hits AS (
                     SELECT s.leaf_idx, s.session_id, s.msg_id, s.role, s.text, s.timestamp,
@@ -2221,34 +2301,28 @@ class AuraStore:
                     JOIN segments s ON s.seg_id = segments_fts.rowid
                     WHERE {' AND '.join(where)}
                 ),
-                ranked AS (
+                per_role_unit AS (
                     SELECT leaf_idx, session_id, msg_id, role, text, timestamp, rank,
                            ROW_NUMBER() OVER (
-                               PARTITION BY leaf_idx, msg_id, role
-                               ORDER BY rank ASC
-                           ) AS key_rn
+                               PARTITION BY {dedupe_partition}
+                               ORDER BY rank ASC, msg_id DESC
+                           ) AS unit_rn
                     FROM fts_hits
                 ),
-                per_leaf AS (
+                by_role AS (
                     SELECT leaf_idx, session_id, msg_id, role, text, timestamp, rank,
                            ROW_NUMBER() OVER (
-                               PARTITION BY leaf_idx
-                               ORDER BY rank ASC, msg_id DESC
-                           ) AS leaf_rn
-                    FROM ranked
-                    WHERE key_rn = 1
-                ),
-                top_segs AS (
-                    SELECT leaf_idx, session_id, msg_id, role, text, timestamp, rank
-                    FROM per_leaf
-                    WHERE leaf_rn <= ?
-                    ORDER BY rank ASC, leaf_idx DESC
-                    LIMIT ?
+                               PARTITION BY role
+                               ORDER BY rank ASC, leaf_idx DESC, msg_id DESC
+                           ) AS role_rank
+                    FROM per_role_unit
+                    WHERE unit_rn = 1
                 )
-                SELECT t.leaf_idx, t.session_id, t.msg_id, t.role, t.text, t.timestamp, t.rank, f.level, f.idx
-                FROM top_segs t
-                LEFT JOIN frontier f ON t.leaf_idx BETWEEN f.lo_leaf AND f.hi_leaf
-                ORDER BY t.rank ASC, t.leaf_idx DESC
+                SELECT b.leaf_idx, b.session_id, b.msg_id, b.role, b.text, b.timestamp, b.role_rank, f.level, f.idx
+                FROM by_role b
+                LEFT JOIN frontier f ON b.leaf_idx BETWEEN f.lo_leaf AND f.hi_leaf
+                WHERE b.role_rank <= ?
+                ORDER BY b.role_rank ASC, b.leaf_idx DESC
             """
             try:
                 return self._conn.execute(sql, params).fetchall()
@@ -2259,8 +2333,8 @@ class AuraStore:
         if not seg_rows and or_expr and or_expr != fts_expr:
             seg_rows = _run_seg_query(or_expr)
 
-        seg_hits = [
-            {
+        for leaf_idx, sid, mid, seg_role, txt, ts, role_rank, fl, fi in seg_rows:
+            hit = {
                 "kind": "segment",
                 "frontier_node": self._fmt_frontier(fl, fi),
                 "leaf": f"L0:{int(leaf_idx)}",
@@ -2272,18 +2346,16 @@ class AuraStore:
                 "snippet": one_line(str(txt), 260),
                 "zoom_hint": f"aura_zoom(level=0, idx={int(leaf_idx)}, msg_id={int(mid)})",
             }
-            for leaf_idx, sid, mid, seg_role, txt, ts, _rank, fl, fi in seg_rows
-        ]
+            candidates.append((str(seg_role), int(role_rank), int(leaf_idx), hit))
 
-        # Combine: exact anchors -> diverse segments -> chapter/node backfill from single pre-fetched list
-        if len(seg_hits) < seg_cap and role is None and all_node_rows:
-            all_node_hits = [self._format_node_hit(nr) for nr in all_node_rows]
-            hits.extend(seg_hits)
-            hits.extend(all_node_hits[: max(0, limit - len(hits))])
-        else:
-            hits.extend(seg_hits[:seg_cap])
-            hits.extend(reserved_nodes[: max(0, limit - len(hits))])
-        return hits[:limit]
+        if len(candidates) < limit and role is None and all_node_rows:
+            leaf_node_rank = branch_rank
+            for nr in all_node_rows:
+                if int(nr[0]) == 0:
+                    leaf_node_rank += 1
+                    candidates.append(("summary", leaf_node_rank, int(nr[3]), self._format_node_hit(nr)))
+
+        return self._select_submodular_hits(candidates, limit)
 
     def _run_node_fts(
         self,
@@ -2367,32 +2439,61 @@ class AuraStore:
             where.append("role = ?")
             params.append(role)
         single_leaf_scope = scope_lo is not None and scope_hi is not None and scope_lo == scope_hi
-        max_per_leaf = limit if single_leaf_scope else 2
-        params.extend([max_per_leaf, limit])
+        dedupe_partition = "role, msg_id" if single_leaf_scope else "role, leaf_idx"
+        params.append(limit)
         sql = f"""
             WITH matched AS (
                 SELECT leaf_idx, session_id, msg_id, role, text, timestamp, seg_id,
                        ROW_NUMBER() OVER (
-                           PARTITION BY leaf_idx
+                           PARTITION BY {dedupe_partition}
                            ORDER BY seg_id DESC
-                       ) AS leaf_rn
+                       ) AS unit_rn
                 FROM segments
                 WHERE {' AND '.join(where)}
             ),
-            top_segs AS (
-                SELECT leaf_idx, session_id, msg_id, role, text, timestamp, seg_id
+            by_role AS (
+                SELECT leaf_idx, session_id, msg_id, role, text, timestamp, seg_id,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY role
+                           ORDER BY leaf_idx DESC, seg_id DESC
+                       ) AS role_rank
                 FROM matched
-                WHERE leaf_rn <= ?
-                ORDER BY leaf_idx DESC, seg_id DESC
-                LIMIT ?
+                WHERE unit_rn = 1
             )
-            SELECT t.leaf_idx, t.session_id, t.msg_id, t.role, t.text, t.timestamp, f.level, f.idx
-            FROM top_segs t
-            LEFT JOIN frontier f ON t.leaf_idx BETWEEN f.lo_leaf AND f.hi_leaf
-            ORDER BY t.leaf_idx DESC, t.seg_id DESC
+            SELECT b.leaf_idx, b.session_id, b.msg_id, b.role, b.text, b.timestamp, b.role_rank, f.level, f.idx
+            FROM by_role b
+            LEFT JOIN frontier f ON b.leaf_idx BETWEEN f.lo_leaf AND f.hi_leaf
+            WHERE b.role_rank <= ?
+            ORDER BY b.role_rank ASC, b.leaf_idx DESC
         """
-        return [
-            {
+        candidates: list[tuple[str, int, int, dict[str, Any]]] = []
+        if role is None:
+            n_where = ["n.level >= 1", "COALESCE(n.reduced_summary, n.digest, '') REGEXP ?"]
+            n_params: list[Any] = [pat]
+            if scope_lo is not None and scope_hi is not None:
+                n_where.append("n.hi_leaf >= ? AND n.lo_leaf <= ?")
+                n_params.extend([scope_lo, scope_hi])
+            n_params.append(limit)
+            n_sql = f"""
+                WITH matched AS (
+                    SELECT n.level, n.idx, n.lo_leaf, n.hi_leaf, n.session_id, n.lo_msg_id,
+                           n.ts_start, n.digest, n.reduced_summary
+                    FROM nodes n
+                    WHERE {' AND '.join(n_where)}
+                    ORDER BY n.level DESC, n.idx DESC
+                    LIMIT ?
+                )
+                SELECT m.level, m.idx, m.lo_leaf, m.hi_leaf, m.session_id, m.lo_msg_id,
+                       m.ts_start, m.digest, m.reduced_summary, f.level, f.idx
+                FROM matched m
+                LEFT JOIN frontier f ON m.lo_leaf BETWEEN f.lo_leaf AND f.hi_leaf
+                ORDER BY m.level DESC, m.idx DESC
+            """
+            for r_idx, nr in enumerate(self._conn.execute(n_sql, n_params), start=1):
+                candidates.append(("summary", r_idx, int(nr[3]), self._format_node_hit(nr)))
+
+        for leaf_idx, sid, mid, seg_role, txt, ts, role_rank, fl, fi in self._conn.execute(sql, params):
+            hit = {
                 "kind": "segment",
                 "frontier_node": self._fmt_frontier(fl, fi),
                 "leaf": f"L0:{int(leaf_idx)}",
@@ -2404,8 +2505,9 @@ class AuraStore:
                 "snippet": one_line(str(txt), 260),
                 "zoom_hint": f"aura_zoom(level=0, idx={int(leaf_idx)}, msg_id={int(mid)})",
             }
-            for leaf_idx, sid, mid, seg_role, txt, ts, fl, fi in self._conn.execute(sql, params)
-        ]
+            candidates.append((str(seg_role), int(role_rank), int(leaf_idx), hit))
+
+        return self._select_submodular_hits(candidates, limit)
 
     def find_focus_nodes(self, topic: str, *, before_leaf: int, limit: int = 2) -> list[TreeNode]:
         """Find deep historical nodes (``hi_leaf < before_leaf``, ``level >= 1``) matching ``topic`` in ONE SQL query."""

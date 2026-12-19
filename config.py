@@ -25,11 +25,14 @@ AUX_TASK_DESCRIPTION = (
 # Defaults: ~8K-token working frontier (32 KB -> 16 KB fold) with <= 512B variable-length nodes.
 DEFAULT_FRONTIER_HIGH_BYTES = 32_000
 DEFAULT_FRONTIER_LOW_RATIO = 0.5
+DEFAULT_FRONTIER_WINDOW_RATIO = 0.06
 DEFAULT_NODE_MAX_BYTES = 512
 DEFAULT_ANCHOR_BUDGET = 12
 DEFAULT_AUX_SUMMARY = False
 DEFAULT_AUX_CONTEXT_BYTES = 16_000
 DEFAULT_TOOL_PREVIEW_CHARS = 300
+DEFAULT_ARCHIVE_TAG_LENGTH = 6
+DEFAULT_COLD_PRUNE_MIN_RECLAIM_BYTES = 512
 
 DEFAULT_COMPRESSION_THRESHOLD = 0.75
 DEFAULT_PROTECT_FIRST_N = 0
@@ -38,12 +41,28 @@ DEFAULT_PROTECT_LAST_N = 6
 EDITABLE_KEYS: tuple[str, ...] = (
     "frontier_high_bytes",
     "frontier_low_ratio",
+    "frontier_window_ratio",
     "node_max_bytes",
     "anchor_budget",
     "aux_summary",
     "aux_context_bytes",
     "tool_preview_chars",
+    "archive_tag_length",
+    "cold_prune_min_reclaim_bytes",
 )
+
+
+def _parse_archive_tag_length(val: Any, default: int = DEFAULT_ARCHIVE_TAG_LENGTH) -> int:
+    """0 disables XML emoji tags (e.g. pure SSMs); positive values clamp to [3, 10]."""
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        n = int(float(val))
+    except (TypeError, ValueError):
+        return default
+    if n <= 0:
+        return 0
+    return max(3, min(10, n))
 
 
 def _clamp_int(val: Any, default: int, lo: int, hi: int) -> int:
@@ -84,14 +103,17 @@ def _to_bool(val: Any, default: bool) -> bool:
 class AuraConfig:
     """Resolved runtime configuration for one profile's Aura instance."""
 
-    # Aura tree & frontier knobs
+    # Aura tree, frontier, & boundary knobs
     frontier_high_bytes: int = DEFAULT_FRONTIER_HIGH_BYTES
     frontier_low_ratio: float = DEFAULT_FRONTIER_LOW_RATIO
+    frontier_window_ratio: float = DEFAULT_FRONTIER_WINDOW_RATIO
     node_max_bytes: int = DEFAULT_NODE_MAX_BYTES
     anchor_budget: int = DEFAULT_ANCHOR_BUDGET
     aux_summary: bool = DEFAULT_AUX_SUMMARY
     aux_context_bytes: int = DEFAULT_AUX_CONTEXT_BYTES
     tool_preview_chars: int = DEFAULT_TOOL_PREVIEW_CHARS
+    archive_tag_length: int = DEFAULT_ARCHIVE_TAG_LENGTH
+    cold_prune_min_reclaim_bytes: int = DEFAULT_COLD_PRUNE_MIN_RECLAIM_BYTES
 
     # Inherited from Hermes core's ``compression:`` config section
     threshold_percent: float = DEFAULT_COMPRESSION_THRESHOLD
@@ -101,9 +123,10 @@ class AuraConfig:
     protect_last_n: int = DEFAULT_PROTECT_LAST_N
 
     def effective_frontier_high(self, context_length: int = 0) -> int:
-        """Bound frontier ceiling to <= 6% of context window (~bytes) on smaller models, floor 6 KB."""
+        """Bound frontier ceiling to ``frontier_window_ratio`` of context window (~bytes), floored at 4 nodes."""
         if context_length and context_length > 0:
-            window_cap = max(6_000, int(context_length * 0.06 * 4))
+            min_floor = max(4 * self.node_max_bytes, 2_048)
+            window_cap = max(min_floor, int(context_length * self.frontier_window_ratio * 4))
             return min(self.frontier_high_bytes, window_cap)
         return self.frontier_high_bytes
 
@@ -111,11 +134,14 @@ class AuraConfig:
         return {
             "frontier_high_bytes": self.frontier_high_bytes,
             "frontier_low_ratio": self.frontier_low_ratio,
+            "frontier_window_ratio": self.frontier_window_ratio,
             "node_max_bytes": self.node_max_bytes,
             "anchor_budget": self.anchor_budget,
             "aux_summary": self.aux_summary,
             "aux_context_bytes": self.aux_context_bytes,
             "tool_preview_chars": self.tool_preview_chars,
+            "archive_tag_length": self.archive_tag_length,
+            "cold_prune_min_reclaim_bytes": self.cold_prune_min_reclaim_bytes,
         }
 
 
@@ -223,6 +249,9 @@ def resolve_config(
         frontier_low_ratio=_clamp_float(
             merged_aura.get("frontier_low_ratio"), DEFAULT_FRONTIER_LOW_RATIO, 0.25, 0.85
         ),
+        frontier_window_ratio=_clamp_float(
+            merged_aura.get("frontier_window_ratio"), DEFAULT_FRONTIER_WINDOW_RATIO, 0.01, 0.50
+        ),
         node_max_bytes=_clamp_int(
             merged_aura.get("node_max_bytes"), DEFAULT_NODE_MAX_BYTES, 160, 2_048
         ),
@@ -235,6 +264,12 @@ def resolve_config(
         ),
         tool_preview_chars=_clamp_int(
             merged_aura.get("tool_preview_chars"), DEFAULT_TOOL_PREVIEW_CHARS, 80, 4_000
+        ),
+        archive_tag_length=_parse_archive_tag_length(
+            merged_aura.get("archive_tag_length"), DEFAULT_ARCHIVE_TAG_LENGTH
+        ),
+        cold_prune_min_reclaim_bytes=_clamp_int(
+            merged_aura.get("cold_prune_min_reclaim_bytes"), DEFAULT_COLD_PRUNE_MIN_RECLAIM_BYTES, 0, 512_000
         ),
         threshold_percent=_clamp_float(
             comp.get("threshold"), DEFAULT_COMPRESSION_THRESHOLD, 0.05, 0.98
@@ -257,6 +292,10 @@ def parse_editable_overrides(values: Mapping[str, Any]) -> dict[str, Any]:
         out["frontier_low_ratio"] = _clamp_float(
             values["frontier_low_ratio"], DEFAULT_FRONTIER_LOW_RATIO, 0.25, 0.85
         )
+    if "frontier_window_ratio" in values:
+        out["frontier_window_ratio"] = _clamp_float(
+            values["frontier_window_ratio"], DEFAULT_FRONTIER_WINDOW_RATIO, 0.01, 0.50
+        )
     if "node_max_bytes" in values:
         out["node_max_bytes"] = _clamp_int(
             values["node_max_bytes"], DEFAULT_NODE_MAX_BYTES, 160, 2_048
@@ -274,5 +313,13 @@ def parse_editable_overrides(values: Mapping[str, Any]) -> dict[str, Any]:
     if "tool_preview_chars" in values:
         out["tool_preview_chars"] = _clamp_int(
             values["tool_preview_chars"], DEFAULT_TOOL_PREVIEW_CHARS, 80, 4_000
+        )
+    if "archive_tag_length" in values:
+        out["archive_tag_length"] = _parse_archive_tag_length(
+            values["archive_tag_length"], DEFAULT_ARCHIVE_TAG_LENGTH
+        )
+    if "cold_prune_min_reclaim_bytes" in values:
+        out["cold_prune_min_reclaim_bytes"] = _clamp_int(
+            values["cold_prune_min_reclaim_bytes"], DEFAULT_COLD_PRUNE_MIN_RECLAIM_BYTES, 0, 512_000
         )
     return out

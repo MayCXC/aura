@@ -21,10 +21,13 @@ config_keys:
   - aura.aux_summary
   - aura.frontier_high_bytes
   - aura.frontier_low_ratio
+  - aura.frontier_window_ratio
   - aura.node_max_bytes
   - aura.anchor_budget
   - aura.aux_context_bytes
   - aura.tool_preview_chars
+  - aura.archive_tag_length
+  - aura.cold_prune_min_reclaim_bytes
 config_schema:
   frontier_high_bytes:
     type: int
@@ -34,6 +37,10 @@ config_schema:
     type: float
     default: 0.5
     description: Fraction of frontier_high_bytes to fold down to when the frontier exceeds ceiling.
+  frontier_window_ratio:
+    type: float
+    default: 0.06
+    description: Maximum share of the active model context window allocated to the frontier ceiling.
   node_max_bytes:
     type: int
     default: 512
@@ -54,3 +61,11 @@ config_schema:
     type: int
     default: 300
     description: Bounded tool-result preview width returned by aura_zoom(0, i) before full msg_id drill-down.
+  archive_tag_length:
+    type: int
+    default: 6
+    description: Orthogonal emoji count inside <K>...</K> archive tags (3-10; 0 disables tags for pure SSMs).
+  cold_prune_min_reclaim_bytes:
+    type: int
+    default: 512
+    description: Minimum byte savings required before cold-cache tool indirection commits a state.db rewrite (0 = any shrink).
