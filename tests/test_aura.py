@@ -1732,8 +1732,8 @@ def test_external_content_fts_triggers_integrity_and_vacuum(tmp_path: Path) -> N
         st.close()
 
 
-def test_incremental_caching_and_single_query_sql_offload(tmp_path: Path) -> None:
-    """Verify incremental config/root-salt caching and single-query SQLite CTE offloads."""
+def test_single_query_sql_offload_and_direct_pk_reads(tmp_path: Path) -> None:
+    """Verify linear-time path antichain, direct PK root-salt read, and single-query SQLite CTE offloads."""
     from aura.extract import _path_antichain_dedupe
 
     # 1. Linear-time path-prefix antichain handles ASCII neighbors ('-', '.', '/') cleanly
@@ -1749,7 +1749,7 @@ def test_incremental_caching_and_single_query_sql_offload(tmp_path: Path) -> Non
     assert "/repo/a" not in anti and "/repo/a/sub" not in anti
     assert set(anti) == {"/repo/a-b/file.py", "/repo/a.b/file.py", "/repo/a/sub/leaf.py", "/repo/a/other.py"}
 
-    # 2. Incremental store.config() cache (same-conn invalidation, cross-conn invalidation, yaml mtime invalidation)
+    # 2. Config resolves directly from SQLite + YAML with zero stale in-memory memoization
     home = tmp_path / "hermes_home"
     home.mkdir()
     cfg_yaml = home / "config.yaml"
@@ -1759,28 +1759,17 @@ def test_incremental_caching_and_single_query_sql_offload(tmp_path: Path) -> Non
     st2 = AuraStore(hermes_home=home)
     try:
         assert st.config().node_max_bytes == 400
-        # Repeated config() hits cache with ZERO config_overrides SELECTs
-        sql_log: list[str] = []
-        st._conn.set_trace_callback(sql_log.append)
-        assert st.config().node_max_bytes == 400
-        assert not any("config_overrides" in q for q in sql_log), sql_log
-
-        # Local override invalidates immediately
         st.write_config_overrides({"node_max_bytes": 600})
         assert st.config().node_max_bytes == 600
-
-        # Cross-connection override invalidates via PRAGMA data_version
         st2.write_config_overrides({"node_max_bytes": 700})
         assert st.config().node_max_bytes == 700
-
-        # Clear DB override and verify YAML edit invalidates via stat(mtime_ns, size)
         st.write_config_overrides({"node_max_bytes": None})
         assert st.config().node_max_bytes == 400
         cfg_yaml.write_text("aura:\n  node_max_bytes: 550\n  anchor_budget: 16\n", encoding="utf-8")
         assert st.config().node_max_bytes == 550 and st.config().anchor_budget == 16
 
         # 3. Populate 8 leaves + L1/L2/L3 branches so we can verify SQLite query counts
-        st._conn.set_trace_callback(None)
+        sql_log: list[str] = []
         for k in range(8):
             st.ingest_turn(
                 "sess-sql",
@@ -1793,12 +1782,12 @@ def test_incremental_caching_and_single_query_sql_offload(tmp_path: Path) -> Non
         st.ensure_parent_node(2, 1)
         st.apply_reduction(1, 0, "Resolved early quantum drift", source="main")
 
-        # 4. get_root_salt(): 0 SQL queries after warm-up (already populated when leaf 0 inserted!)
+        # 4. get_root_salt(): direct single PK seek on nodes(0, 0), zero node_anchors join
         sql_log.clear()
         st._conn.set_trace_callback(sql_log.append)
         salt = st.get_root_salt()
         assert salt == "sess-sql:100.0"
-        assert sql_log == [], f"Expected 0 SQL queries on cached root salt, got: {sql_log}"
+        assert len(sql_log) == 1 and "node_anchors" not in sql_log[0], sql_log
 
         # 5. _recall_fts (with anchors + summaries + segments) runs in ONE SQLite query
         sql_log.clear()

@@ -15,11 +15,10 @@ import sqlite3
 import threading
 import time
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
-from .config import AuraConfig, PLUGIN_NAME, hermes_config_path, parse_editable_overrides, resolve_config
+from .config import AuraConfig, PLUGIN_NAME, parse_editable_overrides, resolve_config
 from .extract import (
     RoleSegment,
     TurnProjection,
@@ -47,7 +46,6 @@ _NODE_COLS_N = (
 _NON_HUMAN_USER_DISPLAY_KINDS = frozenset({"hidden", "failed_turn", "content_refused", "async_delegation_complete"})
 
 
-@lru_cache(maxsize=1)
 def _hidden_session_sources() -> frozenset[str]:
     """Non-interactive session sources excluded from primary Aura indexing (via Hermes's public ``INTERNAL_LISTING_SOURCES``)."""
     try:
@@ -419,10 +417,6 @@ class AuraStore:
         self._fts_enabled = False
         self._init_schema()
         self._config_override = config
-        self._local_override_epoch = 0
-        self._config_cache_key: Optional[tuple[Any, ...]] = None
-        self._config_cache_val: Optional[AuraConfig] = None
-        self._root_salt_cache: Optional[str] = None
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -521,45 +515,23 @@ class AuraStore:
                         for k, v in parsed.items()
                     ],
                 )
-            self._local_override_epoch += 1
             self._conn.commit()
             return self.read_config_overrides()
 
     def config(self) -> AuraConfig:
         if self._config_override is not None:
             return self._config_override
-        with self._lock:
-            cfg_path = hermes_config_path(self._hermes_home)
-            yaml_stat: tuple[str, int, int] = ("", 0, 0)
-            if cfg_path is not None:
-                try:
-                    st = cfg_path.stat()
-                    yaml_stat = (str(cfg_path), int(st.st_mtime_ns), int(st.st_size))
-                except OSError:
-                    yaml_stat = (str(cfg_path), -1, -1)
-            dv_row = self._conn.execute("PRAGMA data_version").fetchone()
-            data_ver = int(dv_row[0]) if dv_row is not None else 0
-            cache_key = (yaml_stat, data_ver, self._local_override_epoch)
-            if self._config_cache_val is not None and self._config_cache_key == cache_key:
-                return self._config_cache_val
-            resolved = resolve_config(db_overrides=self.read_config_overrides(), hermes_home=self._hermes_home)
-            self._config_cache_key = cache_key
-            self._config_cache_val = resolved
-            return resolved
+        return resolve_config(db_overrides=self.read_config_overrides(), hermes_home=self._hermes_home)
 
     def get_root_salt(self) -> str:
-        """O(1) cached root-leaf ``(session_id:ts_start)`` salt (zero ``node_anchors`` join)."""
-        if self._root_salt_cache is not None:
-            return self._root_salt_cache
+        """Direct PK seek for root-leaf ``(session_id:ts_start)`` salt (zero ``node_anchors`` join)."""
         with self._lock:
             row = self._conn.execute(
                 "SELECT session_id, ts_start FROM nodes WHERE level = 0 AND idx = 0"
             ).fetchone()
             if row is None:
                 return "0"
-            salt = f"{row[0]}:{float(row[1])}"
-            self._root_salt_cache = salt
-            return salt
+            return f"{row[0]}:{float(row[1])}"
 
     @property
     def leaf_count(self) -> int:
@@ -955,8 +927,6 @@ class AuraStore:
                 reduced_source=ret_source,
             )
         )
-        if effective.level == 0 and effective.idx == 0:
-            self._root_salt_cache = f"{effective.session_id}:{effective.ts_start}"
         if not is_new:
             self._update_frontier_line_bytes(effective)
         return effective
@@ -1754,14 +1724,15 @@ class AuraStore:
         context_length: int = 0,
         include_reduce_hint: bool = True,
         read_only: bool = False,
+        cfg: Optional[AuraConfig] = None,
     ) -> tuple[str, str]:
         """Render ``(passive_frontier_lines, active_reduce_hint)`` separately.
 
         Keeping the active ``aura_reduce`` prompt outside the passive ``<K>...</K>`` archive
         box prevents active maintenance instructions from colliding with the passive-data rule.
         """
-        cfg = self.config()
-        budget = max_bytes if max_bytes is not None else cfg.effective_frontier_high(context_length)
+        resolved_cfg = cfg if cfg is not None else self.config()
+        budget = max_bytes if max_bytes is not None else resolved_cfg.effective_frontier_high(context_length)
         with self._lock:
             total = self.leaf_count
             if total == 0:
@@ -1775,11 +1746,11 @@ class AuraStore:
                 nodes = self._project_frontier_prefix(end, max_bytes=budget)
                 full_frontier_view = end == total - 1
             elif lo_leaf == 0 and end == total - 1:
-                self.fold_frontier(context_length=context_length, cfg=cfg)
+                self.fold_frontier(context_length=context_length, cfg=resolved_cfg)
                 nodes = self.get_frontier_nodes(max_bytes=budget)
                 full_frontier_view = True
             else:
-                nodes = self._fit_span_parts(lo_leaf, end, budget, cfg=cfg)
+                nodes = self._fit_span_parts(lo_leaf, end, budget, cfg=resolved_cfg)
 
             if not nodes:
                 return "", ""
@@ -1796,7 +1767,7 @@ class AuraStore:
             kept = list(reversed(kept_rev))
 
             hint = ""
-            if include_reduce_hint and not cfg.aux_summary:
+            if include_reduce_hint and not resolved_cfg.aux_summary:
                 if full_frontier_view and len(kept) == len(nodes):
                     ready_list = self.list_ready_reductions_bottom_up(limit=1)
                     ready_node = ready_list[0] if ready_list else None
@@ -1818,6 +1789,7 @@ class AuraStore:
         context_length: int = 0,
         include_reduce_hint: bool = True,
         read_only: bool = False,
+        cfg: Optional[AuraConfig] = None,
     ) -> str:
         """Render the chronological binary-tree frontier covering ``[lo_leaf, hi_leaf]``."""
         body, hint = self.render_frontier_with_hint(
@@ -1827,6 +1799,7 @@ class AuraStore:
             context_length=context_length,
             include_reduce_hint=include_reduce_hint,
             read_only=read_only,
+            cfg=cfg,
         )
         if not body:
             return ""

@@ -181,7 +181,7 @@ class AuraMemoryProvider(MemoryProvider):
                 ingested = store.sync_session_turns(sid, persistence=reader, messages=messages, cfg=cfg)
                 if ingested > 0:
                     store.fold_frontier(cfg=cfg)
-            self._aux.drain(store, limit=4)
+            self._aux.drain(store, limit=4, cfg=cfg)
         except Exception as exc:
             logger.debug("Aura sync_turn skipped: %s", exc)
 
@@ -191,11 +191,12 @@ class AuraMemoryProvider(MemoryProvider):
             return
         try:
             store = self._open_store()
+            cfg = store.config()
             if self._session_id:
                 reader = self._open_persistence_reader()
-                store.sync_session_turns(self._session_id, persistence=reader, messages=messages)
-            store.fold_frontier()
-            self._aux.drain(store, limit=4)
+                store.sync_session_turns(self._session_id, persistence=reader, messages=messages, cfg=cfg)
+            store.fold_frontier(cfg=cfg)
+            self._aux.drain(store, limit=4, cfg=cfg)
         except Exception as exc:
             logger.debug("Aura provider on_session_end skipped: %s", exc)
 
@@ -217,6 +218,7 @@ class AuraMemoryProvider(MemoryProvider):
                 hi_leaf=self._session_start_leaf - 1,
                 include_reduce_hint=True,
                 read_only=True,
+                cfg=cfg,
             )
             if not frontier:
                 return ""
@@ -279,14 +281,16 @@ class AuraMemoryProvider(MemoryProvider):
             return ""
         try:
             store = self._open_store()
+            cfg = store.config()
             reader = self._open_persistence_reader()
             ingested = store.sync_session_turns(
                 self._session_id or "memory",
                 persistence=reader,
                 messages=messages,
+                cfg=cfg,
             )
-            store.fold_frontier()
-            self._aux.drain(store, limit=4)
+            store.fold_frontier(cfg=cfg)
+            self._aux.drain(store, limit=4, cfg=cfg)
             total = store.leaf_count
             return (
                 f"aura_checkpoint: leaves=0..{max(0, total - 1)} "

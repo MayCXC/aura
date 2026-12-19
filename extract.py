@@ -14,7 +14,6 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from functools import lru_cache
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 
@@ -425,38 +424,20 @@ _NON_TEXT_PART_TYPES = frozenset({"image", "image_url", "input_image", "audio", 
 _PATH_ARG_KEYS = ("path", "file_path", "target_path", "filename", "workdir")
 
 
-@lru_cache(maxsize=1)
-def _resolve_hermes_sanitizers() -> tuple[Any, Any]:
-    sanitize_fn = None
-    redact_fn = None
+def _sanitize_via_hermes(text: str) -> str:
+    """Apply Hermes's public context sanitizer and secret redactor when available."""
     try:
         from agent.memory_manager import sanitize_context
 
-        sanitize_fn = sanitize_context
+        text = sanitize_context(text)
     except Exception:
         pass
     try:
         from agent.redact import redact_sensitive_text
 
-        redact_fn = redact_sensitive_text
+        text = redact_sensitive_text(text, force=True, redact_url_credentials=True)
     except Exception:
         pass
-    return sanitize_fn, redact_fn
-
-
-def _sanitize_via_hermes(text: str) -> str:
-    """Apply Hermes's public context sanitizer and secret redactor when available."""
-    sanitize_fn, redact_fn = _resolve_hermes_sanitizers()
-    if sanitize_fn is not None:
-        try:
-            text = sanitize_fn(text)
-        except Exception:
-            pass
-    if redact_fn is not None:
-        try:
-            text = redact_fn(text, force=True, redact_url_credentials=True)
-        except Exception:
-            pass
     return text
 
 

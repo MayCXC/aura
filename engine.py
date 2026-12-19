@@ -401,11 +401,12 @@ class AuraContextEngine(ContextEngine):
         if not is_non_primary_turn(self._agent_context):
             try:
                 store = self._get_store()
+                cfg = store.config()
                 sid = str(session_id or self._session_id)
                 if sid:
-                    store.sync_session_turns(sid, persistence=self._persistence, messages=messages)
-                store.fold_frontier(context_length=self.context_length)
-                self._aux.drain(store, limit=4)
+                    store.sync_session_turns(sid, persistence=self._persistence, messages=messages, cfg=cfg)
+                store.fold_frontier(context_length=self.context_length, cfg=cfg)
+                self._aux.drain(store, limit=4, cfg=cfg)
             except Exception as exc:
                 logger.debug("Aura on_session_end flush skipped: %s", exc)
         if self._store is not None:
@@ -500,7 +501,7 @@ class AuraContextEngine(ContextEngine):
             if ingested > 0:
                 store.fold_frontier(context_length=self.context_length, cfg=cfg)
             # Level-triggered drain: retries failed reductions or backlog even on non-folding turns
-            self._aux.drain(store, limit=4)
+            self._aux.drain(store, limit=4, cfg=cfg)
         except Exception as exc:
             logger.debug("Aura on_turn_complete ingest failed: %s", exc)
 
@@ -575,15 +576,17 @@ class AuraContextEngine(ContextEngine):
             return out
 
         store = self._get_store()
+        cfg = store.config()
         # Ensure turns in the compacted prefix are indexed in aura.db (single canonical path, idempotent)
         store.sync_session_turns(
             self._session_id or "memory",
             persistence=self._persistence,
             messages=to_compact,
+            cfg=cfg,
         )
 
-        store.fold_frontier(context_length=self.context_length)
-        self._aux.drain(store, limit=4)
+        store.fold_frontier(context_length=self.context_length, cfg=cfg)
+        self._aux.drain(store, limit=4, cfg=cfg)
 
         # Disjoint span [S..C): compute exact hi_leaf from carried tail's stable Hermes identity
         session_start = store.get_session_start_leaf(self._session_id) if self._session_id else None
@@ -635,7 +638,6 @@ class AuraContextEngine(ContextEngine):
         if hi_leaf is None:
             hi_leaf = total_leaves - 1 if total_leaves > 0 else -1
 
-        cfg = store.config()
         frontier_budget = cfg.effective_frontier_high(self.context_length)
         has_in_session_span = hi_leaf >= lo_leaf and total_leaves > 0
         if has_in_session_span:
@@ -645,6 +647,7 @@ class AuraContextEngine(ContextEngine):
                 max_bytes=frontier_budget,
                 context_length=self.context_length,
                 include_reduce_hint=True,
+                cfg=cfg,
             )
         else:
             frontier_text, reduce_hint = "", ""

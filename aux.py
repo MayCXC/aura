@@ -128,19 +128,22 @@ class AuxSummarizer:
     def available(self) -> bool:
         return self._llm is not None and callable(getattr(self._llm, "complete", None))
 
-    def drain(self, store: AuraStore, *, limit: int = 4) -> int:
+    def drain(self, store: AuraStore, *, limit: int = 4, cfg: Any = None) -> int:
         """Level-triggered catch-up: schedule any bottom-up ready reductions if ``aux_summary`` is enabled."""
-        if not self.available or not store.config().aux_summary:
+        if not self.available:
+            return 0
+        resolved_cfg = cfg if cfg is not None else store.config()
+        if not resolved_cfg.aux_summary:
             return 0
         ready = store.list_ready_reductions_bottom_up(limit=limit)
         if not ready:
             return 0
-        return self.schedule(store, ready)
+        return self.schedule(store, ready, cfg=resolved_cfg)
 
-    def schedule(self, store: AuraStore, nodes: Sequence[TreeNode]) -> int:
+    def schedule(self, store: AuraStore, nodes: Sequence[TreeNode], *, cfg: Any = None) -> int:
         """Dispatch background reductions for folded nodes when ``aux_summary`` is enabled."""
-        cfg = store.config()
-        if not cfg.aux_summary or not self.available:
+        resolved_cfg = cfg if cfg is not None else store.config()
+        if not resolved_cfg.aux_summary or not self.available:
             return 0
         scheduled = 0
         now = time.monotonic()
@@ -181,6 +184,7 @@ class AuxSummarizer:
             max_bytes=cfg.aux_context_bytes,
             include_reduce_hint=False,
             read_only=True,
+            cfg=cfg,
         )
         max_b = cfg.node_max_bytes
         stricter_b = max(160, min(320, int(max_b * 0.65)))
