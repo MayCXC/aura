@@ -8,6 +8,7 @@ direct-path fallback for standalone tests/CLI. Zero files outside SQLite.
 from __future__ import annotations
 
 import heapq
+import json
 import logging
 import re
 import sqlite3
@@ -34,7 +35,6 @@ logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 _ANCHOR_KINDS: tuple[str, ...] = ("user_asks", "files", "spills", "errors", "actions", "anchors", "sessions")
-_SQL_CHUNK = 450
 _NODE_COLS = (
     "level, idx, lo_leaf, hi_leaf, session_id, lo_msg_id, hi_msg_id, "
     "ts_start, ts_end, digest, turn_count, reduced_summary, reduced_source"
@@ -195,19 +195,22 @@ def _configure_sqlite_conn(conn: sqlite3.Connection, *, db_label: str = "aura/da
     return conn
 
 
+def _open_direct_sqlite(target: Path, *, db_label: str) -> sqlite3.Connection:
+    """Open ``target`` directly with Hermes's public ``sqlite_support`` WAL/PRAGMA stack."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(target), timeout=5.0, check_same_thread=False)
+    return _configure_sqlite_conn(conn, db_label=db_label)
+
+
 def _open_sqlite(db_path: Optional[Path] = None, *, hermes_home: Optional[str | Path] = None) -> tuple[sqlite3.Connection, Path]:
-    """Open Aura's profile-scoped SQLite database via Hermes's ``plugin_db`` / ``sqlite_support``."""
+    """Open Aura's profile-scoped SQLite database via Hermes's public ``plugin_db`` / ``sqlite_support``."""
     if db_path is not None:
         target = Path(db_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(target), timeout=5.0, check_same_thread=False)
-        return _configure_sqlite_conn(conn, db_label=target.name), target
+        return _open_direct_sqlite(target, db_label=target.name), target
 
     if hermes_home is not None:
         target = Path(hermes_home) / "plugin-data" / PLUGIN_NAME / "data.db"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(target), timeout=5.0, check_same_thread=False)
-        return _configure_sqlite_conn(conn, db_label=f"plugin-data/{PLUGIN_NAME}/data.db"), target
+        return _open_direct_sqlite(target, db_label=f"plugin-data/{PLUGIN_NAME}/data.db"), target
 
     try:
         from plugins.plugin_storage import plugin_data_dir, plugin_db
@@ -221,9 +224,7 @@ def _open_sqlite(db_path: Optional[Path] = None, *, hermes_home: Optional[str | 
 
         home = _Path(_os.environ.get("HERMES_HOME") or (_Path.home() / ".hermes"))
         target = home / "plugin-data" / PLUGIN_NAME / "data.db"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(target), timeout=5.0, check_same_thread=False)
-        return _configure_sqlite_conn(conn, db_label=f"plugin-data/{PLUGIN_NAME}/data.db"), target
+        return _open_direct_sqlite(target, db_label=f"plugin-data/{PLUGIN_NAME}/data.db"), target
 
 
 def _fts_query_safe(query: str) -> str:
@@ -732,29 +733,31 @@ class AuraStore:
             return int(row[0]) if row is not None and row[0] is not None else None
 
     def find_earliest_leaf_by_uids(self, msg_uids: Sequence[str]) -> Optional[int]:
-        """Return the earliest ``L0`` leaf index covering any of ``msg_uids`` via indexed ``IN`` lookups."""
-        cleaned = list(dict.fromkeys(str(u).strip() for u in msg_uids if isinstance(u, str) and u.strip()))
+        """Return the earliest ``L0`` leaf index covering any of ``msg_uids`` in ONE ``json_each(?)`` query."""
+        cleaned = [str(u).strip() for u in msg_uids if isinstance(u, str) and u.strip()]
         if not cleaned:
             return None
-        earliest: Optional[int] = None
+        payload = json.dumps(cleaned)
         with self._lock:
-            for start in range(0, len(cleaned), _SQL_CHUNK):
-                chunk = cleaned[start : start + _SQL_CHUNK]
-                ph = ",".join("?" for _ in chunk)
-                row = self._conn.execute(
-                    f"""
-                    SELECT MIN(leaf_idx) FROM (
-                        SELECT leaf_idx FROM ingested_uids WHERE msg_uid IN ({ph})
-                        UNION ALL
-                        SELECT idx AS leaf_idx FROM nodes WHERE level = 0 AND anchor_uid IN ({ph})
-                    )
-                    """,
-                    chunk + chunk,
-                ).fetchone()
-                if row is not None and row[0] is not None:
-                    cand = int(row[0])
-                    earliest = cand if earliest is None else min(earliest, cand)
-        return earliest
+            row = self._conn.execute(
+                """
+                WITH target(uid) AS MATERIALIZED (
+                    SELECT DISTINCT value FROM json_each(?)
+                )
+                SELECT MIN(leaf_idx) FROM (
+                    SELECT u.leaf_idx
+                    FROM ingested_uids u
+                    JOIN target t ON u.msg_uid = t.uid
+                    UNION ALL
+                    SELECT n.idx AS leaf_idx
+                    FROM nodes n
+                    JOIN target t ON n.anchor_uid = t.uid
+                    WHERE n.level = 0
+                )
+                """,
+                (payload,),
+            ).fetchone()
+            return int(row[0]) if row is not None and row[0] is not None else None
 
     def highest_leaf_for_session(self, session_id: str) -> Optional[int]:
         """Return the highest ``L0`` leaf index ingested for ``session_id``, or None."""
@@ -803,31 +806,29 @@ class AuraStore:
         self,
         keys: Sequence[tuple[int, int]],
     ) -> dict[tuple[int, int], dict[str, list[str]]]:
-        """Batch-load normalized ``node_anchors`` rows for ``keys`` via ``VALUES`` CTEs (zero JSON, zero N+1)."""
+        """Batch-load normalized ``node_anchors`` rows for ``keys`` in ONE static ``json_each(?)`` query."""
         out: dict[tuple[int, int], dict[str, list[str]]] = {}
         if not keys:
             return out
-        unique_keys = list(dict.fromkeys((int(lvl), int(i)) for lvl, i in keys))
-        for start in range(0, len(unique_keys), _SQL_CHUNK):
-            chunk = unique_keys[start : start + _SQL_CHUNK]
-            vals_sql = ",".join("(?, ?)" for _ in chunk)
-            params: list[int] = []
-            for lvl, i in chunk:
-                params.append(lvl)
-                params.append(i)
-            rows = self._conn.execute(
-                f"""
-                WITH target(level, idx) AS (VALUES {vals_sql})
-                SELECT a.level, a.idx, a.kind, a.value
-                FROM target t
-                JOIN node_anchors a ON a.level = t.level AND a.idx = t.idx
-                ORDER BY a.level, a.idx, a.kind, a.ord ASC
-                """,
-                params,
-            ).fetchall()
-            for lvl, i, kind, val in rows:
-                bucket = out.setdefault((int(lvl), int(i)), {})
-                bucket.setdefault(str(kind), []).append(str(val))
+        payload = json.dumps([[int(lvl), int(i)] for lvl, i in keys])
+        rows = self._conn.execute(
+            """
+            WITH target(level, idx) AS (
+                SELECT DISTINCT
+                    CAST(json_extract(value, '$[0]') AS INTEGER),
+                    CAST(json_extract(value, '$[1]') AS INTEGER)
+                FROM json_each(?)
+            )
+            SELECT a.level, a.idx, a.kind, a.value
+            FROM target t
+            JOIN node_anchors a ON a.level = t.level AND a.idx = t.idx
+            ORDER BY a.level, a.idx, a.kind, a.ord ASC
+            """,
+            (payload,),
+        ).fetchall()
+        for lvl, i, kind, val in rows:
+            bucket = out.setdefault((int(lvl), int(i)), {})
+            bucket.setdefault(str(kind), []).append(str(val))
         return out
 
     def _rows_to_nodes(self, rows: Sequence[tuple[Any, ...]]) -> list[TreeNode]:
@@ -957,44 +958,33 @@ class AuraStore:
         return effective
 
     def _known_uids(self, uids: Sequence[str]) -> set[str]:
-        """Return the subset of ``uids`` already present in ``ingested_uids`` via indexed ``IN`` lookup."""
-        cleaned = list(dict.fromkeys(u for u in uids if u))
+        """Return the subset of ``uids`` already present in ``ingested_uids`` in ONE ``json_each(?)`` query."""
+        cleaned = [u for u in uids if u]
         if not cleaned:
             return set()
-        found: set[str] = set()
-        for start in range(0, len(cleaned), _SQL_CHUNK):
-            chunk = cleaned[start : start + _SQL_CHUNK]
-            ph = ",".join("?" for _ in chunk)
-            rows = self._conn.execute(
-                f"SELECT msg_uid FROM ingested_uids WHERE msg_uid IN ({ph})",
-                chunk,
-            ).fetchall()
-            found.update(str(r[0]) for r in rows)
-        return found
+        rows = self._conn.execute(
+            "SELECT u.msg_uid FROM ingested_uids u WHERE u.msg_uid IN (SELECT value FROM json_each(?))",
+            (json.dumps(cleaned),),
+        ).fetchall()
+        return {str(r[0]) for r in rows}
 
     def _has_unseen_uids(self, uids: Sequence[str]) -> bool:
-        """True if any UID in ``uids`` is absent from ``ingested_uids`` (SQL ``NOT EXISTS`` anti-join)."""
-        cleaned = list(dict.fromkeys(u for u in uids if u))
+        """True if any UID in ``uids`` is absent from ``ingested_uids`` (ONE ``json_each(?)`` ``NOT EXISTS`` anti-join)."""
+        cleaned = [u for u in uids if u]
         if not cleaned:
             return False
-        for start in range(0, len(cleaned), _SQL_CHUNK):
-            chunk = cleaned[start : start + _SQL_CHUNK]
-            vals_sql = ",".join("(?)" for _ in chunk)
-            row = self._conn.execute(
-                f"""
-                WITH target(uid) AS (VALUES {vals_sql})
-                SELECT 1
-                FROM target t
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM ingested_uids u WHERE u.msg_uid = t.uid
-                )
-                LIMIT 1
-                """,
-                chunk,
-            ).fetchone()
-            if row is not None:
-                return True
-        return False
+        row = self._conn.execute(
+            """
+            SELECT 1
+            FROM json_each(?) t
+            WHERE NOT EXISTS (
+                SELECT 1 FROM ingested_uids u WHERE u.msg_uid = t.value
+            )
+            LIMIT 1
+            """,
+            (json.dumps(cleaned),),
+        ).fetchone()
+        return row is not None
 
     def _record_ingested_uids(
         self,
@@ -1395,29 +1385,26 @@ class AuraStore:
         return self._rows_to_nodes(rows)
 
     def _get_nodes_for_parts(self, parts: Sequence[tuple[int, int]]) -> list[TreeNode]:
-        """Bulk-fetch an ordered list of ``(level, idx)`` node pairs via native SQLite ``VALUES`` CTE (zero JSON)."""
+        """Bulk-fetch an ordered list of ``(level, idx)`` node pairs in ONE static ``json_each(?)`` query."""
         if not parts:
             return []
-        out_rows: list[tuple[Any, ...]] = []
-        chunk_size = _SQL_CHUNK // 2  # 3 params per tuple (ord, level, idx) -> <= 675 vars
-        for start in range(0, len(parts), chunk_size):
-            chunk = parts[start : start + chunk_size]
-            vals_sql = ",".join("(?, ?, ?)" for _ in chunk)
-            params: list[int] = []
-            for ord_i, (lvl, i) in enumerate(chunk):
-                params.extend((ord_i, int(lvl), int(i)))
-            rows = self._conn.execute(
-                f"""
-                WITH fp(ord, level, idx) AS (VALUES {vals_sql})
-                SELECT {_NODE_COLS_N}
-                FROM fp
-                JOIN nodes n ON n.level = fp.level AND n.idx = fp.idx
-                ORDER BY fp.ord ASC
-                """,
-                params,
-            ).fetchall()
-            out_rows.extend(rows)
-        return self._rows_to_nodes(out_rows)
+        payload = json.dumps([[int(lvl), int(i)] for lvl, i in parts])
+        rows = self._conn.execute(
+            f"""
+            WITH fp(ord, level, idx) AS (
+                SELECT CAST(key AS INTEGER),
+                       CAST(json_extract(value, '$[0]') AS INTEGER),
+                       CAST(json_extract(value, '$[1]') AS INTEGER)
+                FROM json_each(?)
+            )
+            SELECT {_NODE_COLS_N}
+            FROM fp
+            JOIN nodes n ON n.level = fp.level AND n.idx = fp.idx
+            ORDER BY fp.ord ASC
+            """,
+            (payload,),
+        ).fetchall()
+        return self._rows_to_nodes(rows)
 
     def _fold_parts_due(
         self,
@@ -1844,50 +1831,43 @@ class AuraStore:
         return f"{body}\n{hint}" if hint else body
 
     def _first_ready_reduction_under(self, parts: Sequence[tuple[int, int]]) -> Optional[TreeNode]:
-        """Return the lowest-level ready unreduced node strictly under ``parts`` via native ``VALUES`` CTE."""
-        branch_parts = [(int(lvl), int(i)) for lvl, i in parts if int(lvl) >= 1]
+        """Return the lowest-level ready unreduced node strictly under ``parts`` in ONE static ``json_each(?)`` CTE."""
+        branch_parts = [[int(lvl), int(i)] for lvl, i in parts if int(lvl) >= 1]
         if not branch_parts:
             return None
-        best_row: Optional[tuple[Any, ...]] = None
-        for start in range(0, len(branch_parts), _SQL_CHUNK):
-            chunk = branch_parts[start : start + _SQL_CHUNK]
-            vals_sql = ",".join("(?, ?)" for _ in chunk)
-            params: list[int] = []
-            for lvl, i in chunk:
-                params.extend((lvl, i))
-            row = self._conn.execute(
-                f"""
-                WITH RECURSIVE subtree(level, idx) AS (
-                    VALUES {vals_sql}
-                    UNION
-                    SELECT s.level - 1, 2 * s.idx
-                    FROM subtree s
-                    JOIN nodes p ON p.level = s.level AND p.idx = s.idx
-                    WHERE s.level > 1 AND p.reduced_summary IS NULL
-                    UNION
-                    SELECT s.level - 1, 2 * s.idx + 1
-                    FROM subtree s
-                    JOIN nodes p ON p.level = s.level AND p.idx = s.idx
-                    WHERE s.level > 1 AND p.reduced_summary IS NULL
-                )
-                SELECT {_NODE_COLS_N}
+        row = self._conn.execute(
+            f"""
+            WITH RECURSIVE subtree(level, idx) AS (
+                SELECT CAST(json_extract(value, '$[0]') AS INTEGER),
+                       CAST(json_extract(value, '$[1]') AS INTEGER)
+                FROM json_each(?)
+                UNION
+                SELECT s.level - 1, 2 * s.idx
                 FROM subtree s
-                JOIN nodes n ON n.level = s.level AND n.idx = s.idx
-                LEFT JOIN nodes lc ON lc.level = n.level - 1 AND lc.idx = 2 * n.idx
-                LEFT JOIN nodes rc ON rc.level = n.level - 1 AND rc.idx = 2 * n.idx + 1
-                WHERE n.reduced_summary IS NULL
-                  AND (
-                      n.level = 1
-                      OR (lc.reduced_summary IS NOT NULL AND rc.reduced_summary IS NOT NULL)
-                  )
-                ORDER BY n.level ASC, n.idx ASC
-                LIMIT 1
-                """,
-                params,
-            ).fetchone()
-            if row is not None and (best_row is None or (int(row[0]), int(row[1])) < (int(best_row[0]), int(best_row[1]))):
-                best_row = row
-        return self._row_to_node(best_row) if best_row is not None else None
+                JOIN nodes p ON p.level = s.level AND p.idx = s.idx
+                WHERE s.level > 1 AND p.reduced_summary IS NULL
+                UNION
+                SELECT s.level - 1, 2 * s.idx + 1
+                FROM subtree s
+                JOIN nodes p ON p.level = s.level AND p.idx = s.idx
+                WHERE s.level > 1 AND p.reduced_summary IS NULL
+            )
+            SELECT {_NODE_COLS_N}
+            FROM subtree s
+            JOIN nodes n ON n.level = s.level AND n.idx = s.idx
+            LEFT JOIN nodes lc ON lc.level = n.level - 1 AND lc.idx = 2 * n.idx
+            LEFT JOIN nodes rc ON rc.level = n.level - 1 AND rc.idx = 2 * n.idx + 1
+            WHERE n.reduced_summary IS NULL
+              AND (
+                  n.level = 1
+                  OR (lc.reduced_summary IS NOT NULL AND rc.reduced_summary IS NOT NULL)
+              )
+            ORDER BY n.level ASC, n.idx ASC
+            LIMIT 1
+            """,
+            (json.dumps(branch_parts),),
+        ).fetchone()
+        return self._row_to_node(row) if row is not None else None
 
     # -- Reduction updates (main > aux > det) ---------------------------------
 
@@ -2315,29 +2295,29 @@ class AuraStore:
         *,
         tokens: Optional[Sequence[str]] = None,
     ) -> list[dict[str, Any]]:
-        """Exact/substring match over normalized ``node_anchors`` via SQLite ``CROSS JOIN`` CTE (zero JSON)."""
+        """Exact/substring match over normalized ``node_anchors`` via ONE static ``json_each(?)`` CROSS JOIN CTE."""
         raw_tokens = list(tokens) if tokens is not None else [t for t in re.split(r"\s+", query.strip()) if t]
-        needles = list(dict.fromkeys(t.lower() for t in raw_tokens if t))
+        needles = [t.lower() for t in raw_tokens if t]
         if not needles:
             return []
-        vals_sql = ",".join("(?)" for _ in needles)
-        where = [
-            "a.level = 0",
-            "a.kind IN ('anchors', 'files', 'spills', 'errors')",
-            "instr(a.value_lc, nd.tok) > 0",
-        ]
-        params: list[Any] = list(needles)
-        if scope_lo is not None and scope_hi is not None:
-            where.append("a.idx BETWEEN ? AND ?")
-            params.extend([scope_lo, scope_hi])
-        params.append(limit)
-        sql = f"""
-            WITH needles(tok) AS (VALUES {vals_sql}),
+        params: dict[str, Any] = {
+            "needles_json": json.dumps(needles),
+            "lo": scope_lo,
+            "hi": scope_hi,
+            "lim": limit,
+        }
+        sql = """
+            WITH needles(tok) AS MATERIALIZED (
+                SELECT DISTINCT value FROM json_each(:needles_json)
+            ),
             matched_items AS MATERIALIZED (
                 SELECT a.idx, a.value, nd.tok
                 FROM node_anchors a
                 CROSS JOIN needles nd
-                WHERE {' AND '.join(where)}
+                WHERE a.level = 0
+                  AND a.kind IN ('anchors', 'files', 'spills', 'errors')
+                  AND instr(a.value_lc, nd.tok) > 0
+                  AND (:lo IS NULL OR a.idx BETWEEN :lo AND :hi)
             ),
             grouped AS (
                 SELECT idx
@@ -2345,7 +2325,7 @@ class AuraStore:
                 GROUP BY idx
                 HAVING COUNT(DISTINCT tok) = (SELECT COUNT(*) FROM needles)
                 ORDER BY idx DESC
-                LIMIT ?
+                LIMIT :lim
             )
             SELECT n.idx, n.lo_leaf, n.session_id, n.lo_msg_id, n.ts_start,
                    n.digest, n.reduced_summary, f.level, f.idx,
@@ -2391,56 +2371,93 @@ class AuraStore:
             "zoom_hint": f"aura_zoom(level={int(lvl)}, idx={int(i)})",
         }
 
-    _CHANNEL_TIE_PRIORITY: dict[str, int] = {
-        "anchor": 6,
-        "summary": 5,
-        "assistant": 4,
-        "user": 3,
-        "tool_result": 2,
-        "tool_call": 1,
-    }
+    # Pure-SQLite greedy submodular maximizer over lightweight materialized candidate tuples:
+    # Delta U(h | S) = 1 / (r_c(h) * (1 + n_c(S)) * (1 + n_leaf(S))), tie-broken by semantic
+    # channel priority (anchor=6 > summary=5 > assistant=4 > user=3 > tool_result=2 > tool_call=1)
+    # and recency (leaf_coord DESC). Text bodies and frontier rows are joined ONLY for the <= :lim winners.
+    _SQL_SUBMODULAR_PICK_CTE = """
+        pick(step, cid, used_j, ch_j, lf_j) AS (
+            SELECT 1, cid,
+                   json_array(cid),
+                   json_object(chan, 1),
+                   json_object('l' || leaf_coord, 1)
+            FROM (
+                SELECT cid, chan, leaf_coord
+                FROM cands
+                ORDER BY (1.0 / (CASE WHEN ch_rank < 1 THEN 1 ELSE ch_rank END)) DESC,
+                         prio DESC, leaf_coord DESC, cid ASC
+                LIMIT 1
+            )
+            UNION ALL
+            SELECT p.step + 1, nxt.cid,
+                   json_insert(p.used_j, '$[#]', nxt.cid),
+                   json_set(p.ch_j, '$.' || nxt.chan, COALESCE(json_extract(p.ch_j, '$.' || nxt.chan), 0) + 1),
+                   json_set(p.lf_j, '$.l' || nxt.leaf_coord, COALESCE(json_extract(p.lf_j, '$.l' || nxt.leaf_coord), 0) + 1)
+            FROM pick p
+            JOIN cands nxt ON nxt.cid = (
+                SELECT c2.cid
+                FROM cands c2
+                WHERE NOT EXISTS (SELECT 1 FROM json_each(p.used_j) WHERE value = c2.cid)
+                ORDER BY (
+                    1.0 / (
+                        (CASE WHEN c2.ch_rank < 1 THEN 1 ELSE c2.ch_rank END)
+                        * (1 + COALESCE(json_extract(p.ch_j, '$.' || c2.chan), 0))
+                        * (1 + COALESCE(json_extract(p.lf_j, '$.l' || c2.leaf_coord), 0))
+                    )
+                ) DESC,
+                c2.prio DESC, c2.leaf_coord DESC, c2.cid ASC
+                LIMIT 1
+            )
+            WHERE p.step < :lim
+        )
+    """
 
-    @classmethod
-    def _select_submodular_hits(
-        cls,
-        candidates: Sequence[tuple[str, int, int, dict[str, Any]]],
-        limit: int,
-    ) -> list[dict[str, Any]]:
-        """Parameter-free greedy maximizer of submodular ``(channel, leaf)`` coverage utility.
-
-        Each candidate is ``(channel, within_channel_rank, leaf_coord, hit_dict)`` where
-        ``within_channel_rank >= 1`` is strictly scale-invariant (eliminating cross-role BM25
-        document-length distortion). Marginal utility:
-            ``Delta U(h | S) = 1 / (r_c(h) * (1 + n_c(S)) * (1 + n_leaf(S)))``
-        with deterministic semantic tie-break ``anchor > summary > assistant > user > tool_result > tool_call``
-        and recency (newest leaf).
-        """
-        if not candidates or limit <= 0:
-            return []
-        chosen: list[dict[str, Any]] = []
-        used: set[int] = set()
-        role_cnt: dict[str, int] = {}
-        leaf_cnt: dict[int, int] = {}
-        prio_map = cls._CHANNEL_TIE_PRIORITY
-        while len(chosen) < limit:
-            best_score: Optional[tuple[float, int, int]] = None
-            best_idx: Optional[int] = None
-            for i, (ch, r_c, l_coord, _hit) in enumerate(candidates):
-                if i in used:
-                    continue
-                marginal = 1.0 / (max(1, r_c) * (1 + role_cnt.get(ch, 0)) * (1 + leaf_cnt.get(l_coord, 0)))
-                score = (marginal, prio_map.get(ch, 0), l_coord)
-                if best_score is None or score > best_score:
-                    best_score = score
-                    best_idx = i
-            if best_idx is None:
-                break
-            used.add(best_idx)
-            ch, _r_c, l_coord, hit = candidates[best_idx]
-            role_cnt[ch] = role_cnt.get(ch, 0) + 1
-            leaf_cnt[l_coord] = leaf_cnt.get(l_coord, 0) + 1
-            chosen.append(hit)
-        return chosen
+    def _format_picked_hits(self, rows: Sequence[tuple[Any, ...]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for chan, n_lvl, n_idx, lo_l, hi_l, sid, mid, ts, body, extra, fl, fi in rows:
+            chan_s = str(chan)
+            if chan_s == "anchor":
+                matched = [s for s in str(extra or "").split("\x1f") if s]
+                out.append({
+                    "kind": "anchor",
+                    "frontier_node": self._fmt_frontier(fl, fi),
+                    "leaf": f"L0:{int(n_idx)}",
+                    "leaf_idx": int(n_idx),
+                    "role": "anchor",
+                    "date": format_date(float(ts or 0.0)),
+                    "session_id": str(sid),
+                    "msg_id": int(mid),
+                    "matched_anchors": matched[:6],
+                    "snippet": one_line(str(body or ""), 260),
+                    "zoom_hint": f"aura_zoom(level=0, idx={int(n_idx)})",
+                })
+            elif chan_s == "summary":
+                out.append({
+                    "kind": "node",
+                    "frontier_node": self._fmt_frontier(fl, fi),
+                    "node": f"L{int(n_lvl)}:{int(n_idx)}",
+                    "span": [int(lo_l), int(hi_l)],
+                    "role": "summary",
+                    "date": format_date(float(ts or 0.0)),
+                    "session_id": str(sid),
+                    "msg_id": int(mid),
+                    "snippet": one_line(str(body or ""), 260),
+                    "zoom_hint": f"aura_zoom(level={int(n_lvl)}, idx={int(n_idx)})",
+                })
+            else:
+                out.append({
+                    "kind": "segment",
+                    "frontier_node": self._fmt_frontier(fl, fi),
+                    "leaf": f"L0:{int(n_idx)}",
+                    "leaf_idx": int(n_idx),
+                    "role": chan_s,
+                    "date": format_date(float(ts or 0.0)),
+                    "session_id": str(sid),
+                    "msg_id": int(mid),
+                    "snippet": one_line(str(body or ""), 260),
+                    "zoom_hint": f"aura_zoom(level=0, idx={int(n_idx)}, msg_id={int(mid)})",
+                })
+        return out
 
     def _recall_fts(
         self,
@@ -2468,119 +2485,105 @@ class AuraStore:
             chosen = branch_rows if branch_rows else node_rows
             return [self._format_node_hit(nr) for nr in chosen[:limit]]
 
-        candidates: list[tuple[str, int, int, dict[str, Any]]] = []
         single_leaf_scope = scope_lo is not None and scope_hi is not None and scope_lo == scope_hi
         dedupe_partition = "role, msg_id" if single_leaf_scope else "role, leaf_idx"
+        q_anchors = [t.lower() for t in extract_anchors(query, limit=4) if t] if role is None else []
 
-        q_anchors = extract_anchors(query, limit=4) if role is None else []
-
-        def _run_unified_fts(expr: str, include_anchors: bool) -> list[tuple[Any, ...]]:
+        def _run_unified_fts(expr: str) -> list[tuple[Any, ...]]:
             ctes: list[str] = []
             unions: list[str] = []
-            params: list[Any] = []
-
-            if include_anchors and q_anchors:
-                needles = list(dict.fromkeys(t.lower() for t in q_anchors if t))
-                if needles:
-                    vals_sql = ",".join("(?)" for _ in needles)
-                    a_where = [
-                        "a.level = 0",
-                        "a.kind IN ('anchors', 'files', 'spills', 'errors')",
-                        "instr(a.value_lc, nd.tok) > 0",
-                    ]
-                    params.extend(needles)
-                    if scope_lo is not None and scope_hi is not None:
-                        a_where.append("a.idx BETWEEN ? AND ?")
-                        params.extend([scope_lo, scope_hi])
-                    params.append(limit)
-                    ctes.append(
-                        f"""
-                        anchor_needles(tok) AS (VALUES {vals_sql}),
-                        anchor_matches AS MATERIALIZED (
-                            SELECT a.idx, a.value, nd.tok
-                            FROM node_anchors a
-                            CROSS JOIN anchor_needles nd
-                            WHERE {' AND '.join(a_where)}
-                        ),
-                        anchor_grouped AS (
-                            SELECT idx,
-                                   ROW_NUMBER() OVER (ORDER BY idx DESC) AS ch_rank
-                            FROM anchor_matches
-                            GROUP BY idx
-                            HAVING COUNT(DISTINCT tok) = (SELECT COUNT(*) FROM anchor_needles)
-                            ORDER BY idx DESC
-                            LIMIT ?
-                        )
-                        """
-                    )
-                    unions.append(
-                        """
-                        SELECT 'anchor' AS chan, ag.ch_rank, 0 AS n_level, n.idx AS n_idx,
-                               n.lo_leaf, n.hi_leaf, n.session_id, n.lo_msg_id AS msg_id,
-                               n.ts_start AS ts, COALESCE(n.reduced_summary, n.digest) AS body,
-                               (
-                                   SELECT GROUP_CONCAT(val, char(31))
-                                   FROM (SELECT DISTINCT value AS val FROM anchor_matches am WHERE am.idx = ag.idx LIMIT 6)
-                               ) AS extra
-                        FROM anchor_grouped ag
-                        JOIN nodes n ON n.level = 0 AND n.idx = ag.idx
-                        """
-                    )
-
-            if role is None and expr:
-                n_where = ["nodes_fts MATCH ?"]
-                params.append(expr)
-                if scope_lo is not None and scope_hi is not None:
-                    n_where.append("n.hi_leaf >= ? AND n.lo_leaf <= ?")
-                    params.extend([scope_lo, scope_hi])
-                params.append(limit)
+            params: dict[str, Any] = {
+                "expr": expr,
+                "lo": scope_lo,
+                "hi": scope_hi,
+                "role": role,
+                "lim": limit,
+            }
+            has_anchors = bool(q_anchors)
+            if has_anchors:
+                params["needles_json"] = json.dumps(q_anchors)
                 ctes.append(
-                    f"""
-                    node_hits AS (
-                        SELECT n.level, n.idx, n.lo_leaf, n.hi_leaf, n.session_id, n.lo_msg_id,
-                               n.ts_start, COALESCE(n.reduced_summary, n.digest) AS body,
-                               ROW_NUMBER() OVER (
-                                   ORDER BY (n.level >= 1) DESC, bm25(nodes_fts) ASC, n.level DESC, n.idx DESC
-                               ) AS ch_rank
-                        FROM nodes_fts
-                        JOIN nodes n ON n.node_id = nodes_fts.rowid
-                        WHERE {' AND '.join(n_where)}
-                        ORDER BY (n.level >= 1) DESC, bm25(nodes_fts) ASC, n.level DESC, n.idx DESC
-                        LIMIT ?
+                    """
+                    anchor_needles(tok) AS MATERIALIZED (
+                        SELECT DISTINCT value FROM json_each(:needles_json)
+                    ),
+                    anchor_matches AS MATERIALIZED (
+                        SELECT a.idx, a.value, nd.tok
+                        FROM node_anchors a
+                        CROSS JOIN anchor_needles nd
+                        WHERE a.level = 0
+                          AND a.kind IN ('anchors', 'files', 'spills', 'errors')
+                          AND instr(a.value_lc, nd.tok) > 0
+                          AND (:lo IS NULL OR a.idx BETWEEN :lo AND :hi)
+                    ),
+                    anchor_grouped AS (
+                        SELECT idx,
+                               ROW_NUMBER() OVER (ORDER BY idx DESC) AS ch_rank
+                        FROM anchor_matches
+                        GROUP BY idx
+                        HAVING COUNT(DISTINCT tok) = (SELECT COUNT(*) FROM anchor_needles)
+                        ORDER BY idx DESC
+                        LIMIT :lim
                     )
                     """
                 )
                 unions.append(
                     """
-                    SELECT CASE WHEN nh.level >= 1 THEN 'summary' ELSE 'summary_leaf' END AS chan,
-                           nh.ch_rank, nh.level AS n_level, nh.idx AS n_idx,
-                           nh.lo_leaf, nh.hi_leaf, nh.session_id, nh.lo_msg_id AS msg_id,
-                           nh.ts_start AS ts, nh.body, '' AS extra
+                    SELECT 'anchor' AS chan, ag.ch_rank, 0 AS is_leaf_fb,
+                           0 AS n_level, n.idx AS n_idx, n.lo_leaf, n.hi_leaf,
+                           n.idx AS leaf_coord, 6 AS prio, NULL AS seg_id, n.node_id AS node_id
+                    FROM anchor_grouped ag
+                    JOIN nodes n ON n.level = 0 AND n.idx = ag.idx
+                    """
+                )
+
+            if role is None and expr:
+                ctes.append(
+                    """
+                    node_raw AS (
+                        SELECT n.node_id, n.level, n.idx, n.lo_leaf, n.hi_leaf,
+                               bm25(nodes_fts) AS rank
+                        FROM nodes_fts
+                        JOIN nodes n ON n.node_id = nodes_fts.rowid
+                        WHERE nodes_fts MATCH :expr
+                          AND (:lo IS NULL OR (n.hi_leaf >= :lo AND n.lo_leaf <= :hi))
+                        ORDER BY (n.level >= 1) DESC, bm25(nodes_fts) ASC, n.level DESC, n.idx DESC
+                        LIMIT :lim
+                    ),
+                    node_hits AS (
+                        SELECT node_id, level, idx, lo_leaf, hi_leaf,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY (level >= 1)
+                                   ORDER BY rank ASC, level DESC, idx DESC
+                               ) AS ch_rank
+                        FROM node_raw
+                    )
+                    """
+                )
+                unions.append(
+                    """
+                    SELECT 'summary' AS chan, nh.ch_rank,
+                           CASE WHEN nh.level >= 1 THEN 0 ELSE 1 END AS is_leaf_fb,
+                           nh.level AS n_level, nh.idx AS n_idx, nh.lo_leaf, nh.hi_leaf,
+                           nh.hi_leaf AS leaf_coord, 5 AS prio, NULL AS seg_id, nh.node_id AS node_id
                     FROM node_hits nh
                     """
                 )
 
             if expr:
-                s_where = ["segments_fts MATCH ?"]
-                params.append(expr)
-                if scope_lo is not None and scope_hi is not None:
-                    s_where.append("s.leaf_idx BETWEEN ? AND ?")
-                    params.extend([scope_lo, scope_hi])
-                if role is not None:
-                    s_where.append("s.role = ?")
-                    params.append(role)
-                params.append(limit)
                 ctes.append(
                     f"""
                     seg_hits AS (
-                        SELECT s.leaf_idx, s.session_id, s.msg_id, s.role, s.text, s.timestamp,
+                        SELECT s.seg_id, s.leaf_idx, s.msg_id, s.role,
                                bm25(segments_fts) AS rank
                         FROM segments_fts
                         JOIN segments s ON s.seg_id = segments_fts.rowid
-                        WHERE {' AND '.join(s_where)}
+                        WHERE segments_fts MATCH :expr
+                          AND (:lo IS NULL OR s.leaf_idx BETWEEN :lo AND :hi)
+                          AND (:role IS NULL OR s.role = :role)
                     ),
                     seg_per_unit AS (
-                        SELECT leaf_idx, session_id, msg_id, role, text, timestamp, rank,
+                        SELECT seg_id, leaf_idx, msg_id, role, rank,
                                ROW_NUMBER() OVER (
                                    PARTITION BY {dedupe_partition}
                                    ORDER BY rank ASC, msg_id DESC
@@ -2588,7 +2591,7 @@ class AuraStore:
                         FROM seg_hits
                     ),
                     seg_by_role AS (
-                        SELECT leaf_idx, session_id, msg_id, role, text, timestamp,
+                        SELECT seg_id, leaf_idx, role,
                                ROW_NUMBER() OVER (
                                    PARTITION BY role
                                    ORDER BY rank ASC, leaf_idx DESC, msg_id DESC
@@ -2597,99 +2600,82 @@ class AuraStore:
                         WHERE unit_rn = 1
                     ),
                     seg_top AS (
-                        SELECT leaf_idx, session_id, msg_id, role, text, timestamp, ch_rank
+                        SELECT seg_id, leaf_idx, role, ch_rank
                         FROM seg_by_role
-                        WHERE ch_rank <= ?
+                        WHERE ch_rank <= :lim
                     )
                     """
                 )
                 unions.append(
                     """
-                    SELECT sb.role AS chan, sb.ch_rank, 0 AS n_level, sb.leaf_idx AS n_idx,
+                    SELECT sb.role AS chan, sb.ch_rank, 0 AS is_leaf_fb,
+                           0 AS n_level, sb.leaf_idx AS n_idx,
                            sb.leaf_idx AS lo_leaf, sb.leaf_idx AS hi_leaf,
-                           sb.session_id, sb.msg_id, sb.timestamp AS ts, sb.text AS body, '' AS extra
+                           sb.leaf_idx AS leaf_coord,
+                           CASE sb.role
+                               WHEN 'assistant' THEN 4
+                               WHEN 'user' THEN 3
+                               WHEN 'tool_result' THEN 2
+                               WHEN 'tool_call' THEN 1
+                               ELSE 0
+                           END AS prio,
+                           sb.seg_id AS seg_id, NULL AS node_id
                     FROM seg_top sb
                     """
                 )
 
             if not unions:
                 return []
+
+            extra_expr = (
+                """
+                CASE WHEN c.chan = 'anchor' THEN (
+                    SELECT GROUP_CONCAT(val, char(31))
+                    FROM (SELECT DISTINCT value AS val FROM anchor_matches am WHERE am.idx = c.n_idx LIMIT 6)
+                ) ELSE '' END
+                """
+                if has_anchors
+                else "''"
+            )
             sql = (
-                f"WITH {', '.join(ctes)}, "
-                f"combined AS ({' UNION ALL '.join(unions)}) "
-                "SELECT c.chan, c.ch_rank, c.n_level, c.n_idx, c.lo_leaf, c.hi_leaf, "
-                "       c.session_id, c.msg_id, c.ts, c.body, c.extra, f.level, f.idx "
-                "FROM combined c "
-                "LEFT JOIN frontier f ON c.lo_leaf BETWEEN f.lo_leaf AND f.hi_leaf"
+                f"WITH RECURSIVE {', '.join(ctes)}, "
+                f"raw_cands AS MATERIALIZED ({' UNION ALL '.join(unions)}), "
+                "cands AS MATERIALIZED ("
+                "  SELECT ROW_NUMBER() OVER () AS cid, rc.chan, "
+                "         CASE WHEN rc.is_leaf_fb = 1 "
+                "              THEN rc.ch_rank + (SELECT COUNT(*) FROM raw_cands b WHERE b.chan = 'summary' AND b.is_leaf_fb = 0) "
+                "              ELSE rc.ch_rank END AS ch_rank, "
+                "         rc.n_level, rc.n_idx, rc.lo_leaf, rc.hi_leaf, rc.leaf_coord, rc.prio, rc.seg_id, rc.node_id "
+                "  FROM raw_cands rc "
+                "  WHERE rc.is_leaf_fb = 0 OR (SELECT COUNT(*) FROM raw_cands x WHERE x.is_leaf_fb = 0) < :lim"
+                "), "
+                + self._SQL_SUBMODULAR_PICK_CTE
+                + f"""
+                SELECT c.chan, c.n_level, c.n_idx, c.lo_leaf, c.hi_leaf,
+                       COALESCE(s.session_id, n.session_id) AS session_id,
+                       COALESCE(s.msg_id, n.lo_msg_id) AS msg_id,
+                       COALESCE(s.timestamp, n.ts_start) AS ts,
+                       COALESCE(s.text, n.reduced_summary, n.digest) AS body,
+                       {extra_expr} AS extra,
+                       f.level, f.idx
+                FROM pick p
+                JOIN cands c ON c.cid = p.cid
+                LEFT JOIN segments s ON c.seg_id IS NOT NULL AND s.seg_id = c.seg_id
+                LEFT JOIN nodes n ON c.node_id IS NOT NULL AND n.node_id = c.node_id
+                LEFT JOIN frontier f ON c.lo_leaf BETWEEN f.lo_leaf AND f.hi_leaf
+                ORDER BY p.step ASC
+                """
             )
             try:
                 return self._conn.execute(sql, params).fetchall()
             except sqlite3.DatabaseError:
                 return []
 
-        rows = _run_unified_fts(fts_expr, include_anchors=True)
-        has_fts_chan = any(r[0] != "anchor" for r in rows)
+        rows = _run_unified_fts(fts_expr)
+        has_fts_chan = any(str(r[0]) != "anchor" for r in rows)
         if not has_fts_chan and or_expr and or_expr != fts_expr:
-            rows.extend(_run_unified_fts(or_expr, include_anchors=False))
-
-        leaf_summary_backfill: list[tuple[str, int, int, dict[str, Any]]] = []
-        branch_rank = 0
-        for chan, ch_rank, n_lvl, n_idx, lo_l, hi_l, sid, mid, ts, body, extra, fl, fi in rows:
-            chan_s = str(chan)
-            if chan_s == "anchor":
-                matched = [s for s in str(extra or "").split("\x1f") if s]
-                hit = {
-                    "kind": "anchor",
-                    "frontier_node": self._fmt_frontier(fl, fi),
-                    "leaf": f"L0:{int(n_idx)}",
-                    "leaf_idx": int(n_idx),
-                    "role": "anchor",
-                    "date": format_date(float(ts or 0.0)),
-                    "session_id": str(sid),
-                    "msg_id": int(mid),
-                    "matched_anchors": matched[:6],
-                    "snippet": one_line(str(body), 260),
-                    "zoom_hint": f"aura_zoom(level=0, idx={int(n_idx)})",
-                }
-                candidates.append(("anchor", int(ch_rank), int(n_idx), hit))
-            elif chan_s in ("summary", "summary_leaf"):
-                hit = {
-                    "kind": "node",
-                    "frontier_node": self._fmt_frontier(fl, fi),
-                    "node": f"L{int(n_lvl)}:{int(n_idx)}",
-                    "span": [int(lo_l), int(hi_l)],
-                    "role": "summary",
-                    "date": format_date(float(ts or 0.0)),
-                    "session_id": str(sid),
-                    "msg_id": int(mid),
-                    "snippet": one_line(str(body), 260),
-                    "zoom_hint": f"aura_zoom(level={int(n_lvl)}, idx={int(n_idx)})",
-                }
-                if chan_s == "summary":
-                    branch_rank += 1
-                    candidates.append(("summary", branch_rank, int(hi_l), hit))
-                else:
-                    leaf_summary_backfill.append(("summary", int(ch_rank), int(hi_l), hit))
-            else:
-                hit = {
-                    "kind": "segment",
-                    "frontier_node": self._fmt_frontier(fl, fi),
-                    "leaf": f"L0:{int(n_idx)}",
-                    "leaf_idx": int(n_idx),
-                    "role": chan_s,
-                    "date": format_date(float(ts or 0.0)),
-                    "session_id": str(sid),
-                    "msg_id": int(mid),
-                    "snippet": one_line(str(body), 260),
-                    "zoom_hint": f"aura_zoom(level=0, idx={int(n_idx)}, msg_id={int(mid)})",
-                }
-                candidates.append((chan_s, int(ch_rank), int(n_idx), hit))
-
-        if len(candidates) < limit and role is None and leaf_summary_backfill:
-            for offset, (_ch, _rc, hi_coord, hit) in enumerate(leaf_summary_backfill, start=1):
-                candidates.append(("summary", branch_rank + offset, hi_coord, hit))
-
-        return self._select_submodular_hits(candidates, limit)
+            rows = _run_unified_fts(or_expr)
+        return self._format_picked_hits(rows)
 
     def _run_node_fts(
         self,
@@ -2763,30 +2749,30 @@ class AuraStore:
             """
             return [self._format_node_hit(nr) for nr in self._conn.execute(sql, params)]
 
-        s_where = ["text REGEXP ?"]
-        params = [pat]
-        if scope_lo is not None and scope_hi is not None:
-            s_where.append("leaf_idx BETWEEN ? AND ?")
-            params.extend([scope_lo, scope_hi])
-        if role is not None:
-            s_where.append("role = ?")
-            params.append(role)
         single_leaf_scope = scope_lo is not None and scope_hi is not None and scope_lo == scope_hi
         dedupe_partition = "role, msg_id" if single_leaf_scope else "role, leaf_idx"
-
+        params_r: dict[str, Any] = {
+            "pat": pat,
+            "lo": scope_lo,
+            "hi": scope_hi,
+            "role": role,
+            "lim": limit,
+        }
         ctes = [
             f"""
             seg_matched AS (
-                SELECT leaf_idx, session_id, msg_id, role, text, timestamp, seg_id,
+                SELECT seg_id, leaf_idx, msg_id, role,
                        ROW_NUMBER() OVER (
                            PARTITION BY {dedupe_partition}
                            ORDER BY seg_id DESC
                        ) AS unit_rn
                 FROM segments
-                WHERE {' AND '.join(s_where)}
+                WHERE text REGEXP :pat
+                  AND (:lo IS NULL OR leaf_idx BETWEEN :lo AND :hi)
+                  AND (:role IS NULL OR role = :role)
             ),
             seg_by_role AS (
-                SELECT leaf_idx, session_id, msg_id, role, text, timestamp,
+                SELECT seg_id, leaf_idx, role,
                        ROW_NUMBER() OVER (
                            PARTITION BY role
                            ORDER BY leaf_idx DESC, seg_id DESC
@@ -2795,9 +2781,9 @@ class AuraStore:
                 WHERE unit_rn = 1
             ),
             seg_top AS (
-                SELECT leaf_idx, session_id, msg_id, role, text, timestamp, ch_rank
+                SELECT seg_id, leaf_idx, role, ch_rank
                 FROM seg_by_role
-                WHERE ch_rank <= ?
+                WHERE ch_rank <= :lim
             )
             """
         ]
@@ -2805,94 +2791,86 @@ class AuraStore:
             """
             SELECT sb.role AS chan, sb.ch_rank, 0 AS n_level, sb.leaf_idx AS n_idx,
                    sb.leaf_idx AS lo_leaf, sb.leaf_idx AS hi_leaf,
-                   sb.session_id, sb.msg_id, sb.timestamp AS ts, sb.text AS body
+                   sb.leaf_idx AS leaf_coord,
+                   CASE sb.role
+                       WHEN 'assistant' THEN 4
+                       WHEN 'user' THEN 3
+                       WHEN 'tool_result' THEN 2
+                       WHEN 'tool_call' THEN 1
+                       ELSE 0
+                   END AS prio,
+                   sb.seg_id AS seg_id, NULL AS node_id
             FROM seg_top sb
             """
         ]
-        params.append(limit)
         if role is None:
-            n_where = ["n.level >= 1", "COALESCE(n.reduced_summary, n.digest, '') REGEXP ?"]
-            params.append(pat)
-            if scope_lo is not None and scope_hi is not None:
-                n_where.append("n.hi_leaf >= ? AND n.lo_leaf <= ?")
-                params.extend([scope_lo, scope_hi])
-            params.append(limit)
             ctes.append(
-                f"""
+                """
                 node_matched AS (
-                    SELECT n.level, n.idx, n.lo_leaf, n.hi_leaf, n.session_id, n.lo_msg_id,
-                           n.ts_start, COALESCE(n.reduced_summary, n.digest) AS body,
+                    SELECT n.node_id, n.level, n.idx, n.lo_leaf, n.hi_leaf,
                            ROW_NUMBER() OVER (ORDER BY n.level DESC, n.idx DESC) AS ch_rank
                     FROM nodes n
-                    WHERE {' AND '.join(n_where)}
+                    WHERE n.level >= 1
+                      AND COALESCE(n.reduced_summary, n.digest, '') REGEXP :pat
+                      AND (:lo IS NULL OR (n.hi_leaf >= :lo AND n.lo_leaf <= :hi))
                     ORDER BY n.level DESC, n.idx DESC
-                    LIMIT ?
+                    LIMIT :lim
                 )
                 """
             )
             unions.append(
                 """
                 SELECT 'summary' AS chan, nm.ch_rank, nm.level AS n_level, nm.idx AS n_idx,
-                       nm.lo_leaf, nm.hi_leaf, nm.session_id, nm.lo_msg_id AS msg_id,
-                       nm.ts_start AS ts, nm.body
+                       nm.lo_leaf, nm.hi_leaf, nm.hi_leaf AS leaf_coord,
+                       5 AS prio, NULL AS seg_id, nm.node_id AS node_id
                 FROM node_matched nm
                 """
             )
         sql = (
-            f"WITH {', '.join(ctes)}, "
-            f"combined AS ({' UNION ALL '.join(unions)}) "
-            "SELECT c.chan, c.ch_rank, c.n_level, c.n_idx, c.lo_leaf, c.hi_leaf, "
-            "       c.session_id, c.msg_id, c.ts, c.body, f.level, f.idx "
-            "FROM combined c "
-            "LEFT JOIN frontier f ON c.lo_leaf BETWEEN f.lo_leaf AND f.hi_leaf"
+            f"WITH RECURSIVE {', '.join(ctes)}, "
+            f"raw_cands AS ({' UNION ALL '.join(unions)}), "
+            "cands AS MATERIALIZED ("
+            "  SELECT ROW_NUMBER() OVER () AS cid, chan, ch_rank, n_level, n_idx, lo_leaf, hi_leaf, leaf_coord, prio, seg_id, node_id "
+            "  FROM raw_cands"
+            "), "
+            + self._SQL_SUBMODULAR_PICK_CTE
+            + """
+            SELECT c.chan, c.n_level, c.n_idx, c.lo_leaf, c.hi_leaf,
+                   COALESCE(s.session_id, n.session_id) AS session_id,
+                   COALESCE(s.msg_id, n.lo_msg_id) AS msg_id,
+                   COALESCE(s.timestamp, n.ts_start) AS ts,
+                   COALESCE(s.text, n.reduced_summary, n.digest) AS body,
+                   '' AS extra,
+                   f.level, f.idx
+            FROM pick p
+            JOIN cands c ON c.cid = p.cid
+            LEFT JOIN segments s ON c.seg_id IS NOT NULL AND s.seg_id = c.seg_id
+            LEFT JOIN nodes n ON c.node_id IS NOT NULL AND n.node_id = c.node_id
+            LEFT JOIN frontier f ON c.lo_leaf BETWEEN f.lo_leaf AND f.hi_leaf
+            ORDER BY p.step ASC
+            """
         )
-        candidates: list[tuple[str, int, int, dict[str, Any]]] = []
-        for chan, ch_rank, n_lvl, n_idx, lo_l, hi_l, sid, mid, ts, body, fl, fi in self._conn.execute(sql, params):
-            chan_s = str(chan)
-            if chan_s == "summary":
-                hit = {
-                    "kind": "node",
-                    "frontier_node": self._fmt_frontier(fl, fi),
-                    "node": f"L{int(n_lvl)}:{int(n_idx)}",
-                    "span": [int(lo_l), int(hi_l)],
-                    "role": "summary",
-                    "date": format_date(float(ts or 0.0)),
-                    "session_id": str(sid),
-                    "msg_id": int(mid),
-                    "snippet": one_line(str(body), 260),
-                    "zoom_hint": f"aura_zoom(level={int(n_lvl)}, idx={int(n_idx)})",
-                }
-                candidates.append(("summary", int(ch_rank), int(hi_l), hit))
-            else:
-                hit = {
-                    "kind": "segment",
-                    "frontier_node": self._fmt_frontier(fl, fi),
-                    "leaf": f"L0:{int(n_idx)}",
-                    "leaf_idx": int(n_idx),
-                    "role": chan_s,
-                    "date": format_date(float(ts or 0.0)),
-                    "session_id": str(sid),
-                    "msg_id": int(mid),
-                    "snippet": one_line(str(body), 260),
-                    "zoom_hint": f"aura_zoom(level=0, idx={int(n_idx)}, msg_id={int(mid)})",
-                }
-                candidates.append((chan_s, int(ch_rank), int(n_idx), hit))
-
-        return self._select_submodular_hits(candidates, limit)
+        return self._format_picked_hits(self._conn.execute(sql, params_r).fetchall())
 
     def find_focus_nodes(self, topic: str, *, before_leaf: int, limit: int = 2) -> list[TreeNode]:
-        """Find deep historical nodes (``hi_leaf < before_leaf``, ``level >= 1``) matching ``topic`` in ONE SQL query."""
+        """Find deep historical nodes (``hi_leaf < before_leaf``, ``level >= 1``) matching ``topic`` in ONE static SQL query."""
         q = (topic or "").strip()
         if not q or before_leaf <= 0 or limit <= 0:
             return []
         fts_expr = _fts_query_safe(q)
         or_expr = _fts_or_query(q)
-        tokens = list(dict.fromkeys(tok.lower() for tok in q.split() if len(tok) >= 2))
+        tokens = [tok.lower() for tok in q.split() if len(tok) >= 2]
+        tokens_json = json.dumps(tokens)
 
         def _run_combined(expr: str) -> list[TreeNode]:
             ctes: list[str] = []
             unions: list[str] = []
-            params: list[Any] = []
+            params: dict[str, Any] = {
+                "expr": expr,
+                "before_leaf": int(before_leaf),
+                "lim": int(limit),
+                "tokens_json": tokens_json,
+            }
             if self._fts_enabled and expr:
                 ctes.append(
                     """
@@ -2900,18 +2878,16 @@ class AuraStore:
                         SELECT n.node_id, bm25(nodes_fts) AS rank_val
                         FROM nodes_fts
                         JOIN nodes n ON n.node_id = nodes_fts.rowid
-                        WHERE nodes_fts MATCH ?
+                        WHERE nodes_fts MATCH :expr
                           AND n.level >= 1
-                          AND n.hi_leaf < ?
+                          AND n.hi_leaf < :before_leaf
                         ORDER BY bm25(nodes_fts) ASC, n.level DESC, n.idx DESC
-                        LIMIT ?
+                        LIMIT :lim
                     )
                     """
                 )
-                params.extend([expr, int(before_leaf), int(limit)])
                 unions.append("SELECT node_id, 0 AS prio, rank_val FROM fts_hits")
             if tokens:
-                ph = ",".join("?" for _ in tokens)
                 anti = "AND NOT EXISTS (SELECT 1 FROM fts_hits f WHERE f.node_id = n.node_id)" if unions else ""
                 ctes.append(
                     f"""
@@ -2920,16 +2896,15 @@ class AuraStore:
                         FROM node_anchors na
                         JOIN nodes n ON n.level = na.level AND n.idx = na.idx
                         WHERE na.level >= 1
-                          AND n.hi_leaf < ?
-                          AND na.value_lc IN ({ph})
+                          AND n.hi_leaf < :before_leaf
+                          AND na.value_lc IN (SELECT value FROM json_each(:tokens_json))
                           {anti}
                         GROUP BY n.node_id
                         ORDER BY COUNT(DISTINCT na.value_lc) DESC, n.level DESC, n.idx DESC
-                        LIMIT ?
+                        LIMIT :lim
                     )
                     """
                 )
-                params.extend([int(before_leaf), *tokens, int(limit)])
                 unions.append("SELECT node_id, 1 AS prio, rank_val FROM anchor_hits")
             if not unions:
                 return []
@@ -2940,9 +2915,8 @@ class AuraStore:
                 "FROM picked p "
                 "JOIN nodes n ON n.node_id = p.node_id "
                 "ORDER BY p.prio ASC, p.rank_val ASC, n.level DESC, n.idx DESC "
-                "LIMIT ?"
+                "LIMIT :lim"
             )
-            params.append(int(limit))
             try:
                 rows = self._conn.execute(sql, params).fetchall()
                 return self._rows_to_nodes(rows)
